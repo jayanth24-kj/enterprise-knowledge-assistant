@@ -14,7 +14,7 @@ from app.services.extraction_schema_generator import (
     ExtractionSchemaGenerationError,
     generate_extraction_fields,
 )
-from app.workflows.extraction_workflow import execute_extraction_workflow
+from app.workflows.document_workflow import execute_document_workflow
 
 logger = logging.getLogger(__name__)
 
@@ -97,12 +97,13 @@ async def extract_document_fields(
             )
 
         result = await run_in_threadpool(
-            execute_extraction_workflow,
+            execute_document_workflow,
+            "extract",
             payload.query,
-            fields,
             principal,
             service,
             payload.top_k,
+            fields=fields,
         )
 
         return {

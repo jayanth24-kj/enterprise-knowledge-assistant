@@ -17,7 +17,7 @@ from app.retrieval.chroma_store import (
 from app.retrieval.local_reranker import RerankerError, get_local_reranker
 from app.security.authorization import UserPrincipal
 from app.services.rag_service import RAGAnswerError, generate_grounded_answer
-from app.workflows.rag_workflow import execute_rag_workflow
+from app.workflows.document_workflow import execute_document_workflow
 
 logger = logging.getLogger(__name__)
 
@@ -211,14 +211,15 @@ async def ask_documents(
 
     try:
         workflow_result = await run_in_threadpool(
-            execute_rag_workflow,
+            execute_document_workflow,
+            "ask",
             payload.query.strip(),
             principal,
-            top_k,
             service,
-            settings,
-            build_chat_model,
-            generate_grounded_answer,
+            top_k,
+            settings=settings,
+            model_factory=build_chat_model,
+            answer_generator=generate_grounded_answer,
         )
 
         sources = workflow_result["sources"]
