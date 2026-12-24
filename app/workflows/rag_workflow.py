@@ -6,6 +6,7 @@ from typing import Any, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from app.retrieval.chroma_store import RetrievedChunk
+from app.tools.langchain_tools import create_document_tools
 
 
 class RAGWorkflowState(TypedDict, total=False):
@@ -31,6 +32,9 @@ def execute_rag_workflow(
 ) -> dict:
     """Run an isolated, authorization-aware RAG workflow."""
 
+    tools = create_document_tools(principal, retrieval_service)
+    search_tool = tools["search_authorized_documents"]
+
     def validate_query(state: RAGWorkflowState) -> dict:
         normalized = state["query"].strip()
 
@@ -43,10 +47,11 @@ def execute_rag_workflow(
         return {"query": normalized}
 
     def retrieve_authorized_documents(state: RAGWorkflowState) -> dict:
-        chunks = retrieval_service.search(
-            state["query"],
-            state["principal"],
-            state["top_k"],
+        chunks = search_tool.invoke(
+            {
+                "query": state["query"],
+                "top_k": state["top_k"],
+            }
         )
         return {"chunks": chunks}
 

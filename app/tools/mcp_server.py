@@ -1,4 +1,4 @@
-"""Authenticated MCP tools for enterprise document retrieval and extraction."""
+﻿"""Authenticated MCP tools backed by shared enterprise document operations."""
 
 from typing import Any
 
@@ -12,11 +12,12 @@ from app.api.routes.retrieval import (
     serialize_result,
 )
 from app.schemas.extraction import ExtractionRequest
-from app.services.structured_extraction import extract_structured_fields
+from app.tools.document_tools import extract_authorized_document_fields
+from app.tools.document_tools import search_authorized_documents as search_documents
 
 
 def create_mcp_server() -> FastMCP:
-    """Create a fresh MCP server with the enterprise document tools."""
+    """Create a fresh MCP server with authenticated document tools."""
 
     server = FastMCP(
         name="Enterprise Knowledge Assistant",
@@ -31,13 +32,14 @@ def create_mcp_server() -> FastMCP:
     )
 
     def get_request(ctx: Context) -> Request:
-        """Resolve the original Starlette request from the MCP context."""
+        """Resolve the original authenticated HTTP request."""
 
-        request_context = ctx.request_context
-        request = getattr(request_context, "request", None)
+        request = getattr(ctx.request_context, "request", None)
 
         if not isinstance(request, Request):
-            raise RuntimeError("The authenticated HTTP request context is unavailable.")
+            raise RuntimeError(
+                "The authenticated HTTP request context is unavailable."
+            )
 
         return request
 
@@ -55,20 +57,15 @@ def create_mcp_server() -> FastMCP:
     ) -> dict[str, Any]:
         """Search only documents authorized for the caller."""
 
-        if not query.strip() or len(query) > 4000:
-            raise ValueError("Query must contain 1 to 4000 characters.")
-
-        if not 1 <= top_k <= 20:
-            raise ValueError("top_k must be between 1 and 20.")
-
         request = get_request(ctx)
         principal = get_authenticated_principal(request)
         service = await run_in_threadpool(get_retrieval_service, request)
 
         chunks = await run_in_threadpool(
-            service.search,
-            query.strip(),
+            search_documents,
+            query,
             principal,
+            service,
             top_k,
         )
 
@@ -107,24 +104,14 @@ def create_mcp_server() -> FastMCP:
         principal = get_authenticated_principal(request)
         service = await run_in_threadpool(get_retrieval_service, request)
 
-        chunks = await run_in_threadpool(
-            service.search,
+        return await run_in_threadpool(
+            extract_authorized_document_fields,
             payload.query,
+            payload.fields,
             principal,
+            service,
             payload.top_k,
         )
-
-        result = await run_in_threadpool(
-            extract_structured_fields,
-            payload.fields,
-            chunks,
-        )
-
-        return {
-            **result,
-            "query": payload.query,
-            "results_count": len(chunks),
-        }
 
     return server
 

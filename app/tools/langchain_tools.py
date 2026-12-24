@@ -1,0 +1,57 @@
+﻿"""LangChain tool adapters for authorized enterprise document operations."""
+
+from langchain_core.tools import StructuredTool
+
+from app.schemas.extraction import ExtractionField
+from app.tools.document_tools import (
+    extract_authorized_document_fields,
+    search_authorized_documents,
+)
+
+
+def create_document_tools(principal, retrieval_service) -> dict:
+    """Create request-scoped tools bound to the authenticated principal."""
+
+    def search_documents(query: str, top_k: int = 5):
+        return search_authorized_documents(
+            query,
+            principal,
+            retrieval_service,
+            top_k,
+        )
+
+    def extract_fields(
+        query: str,
+        fields: list[ExtractionField],
+        top_k: int = 5,
+    ) -> dict:
+        return extract_authorized_document_fields(
+            query,
+            fields,
+            principal,
+            retrieval_service,
+            top_k,
+        )
+
+    search_tool = StructuredTool.from_function(
+        func=search_documents,
+        name="search_authorized_documents",
+        description=(
+            "Search enterprise documents authorized for the authenticated user. "
+            "Returns relevant passages with source metadata."
+        ),
+    )
+
+    extraction_tool = StructuredTool.from_function(
+        func=extract_fields,
+        name="extract_structured_fields",
+        description=(
+            "Extract typed fields from enterprise documents authorized for "
+            "the authenticated user. Extraction is deterministic and local."
+        ),
+    )
+
+    return {
+        search_tool.name: search_tool,
+        extraction_tool.name: extraction_tool,
+    }
