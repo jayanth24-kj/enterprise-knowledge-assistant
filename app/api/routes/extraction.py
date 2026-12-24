@@ -1,4 +1,4 @@
-"""Authorized structured extraction API."""
+﻿"""Authorized structured extraction API."""
 
 import logging
 
@@ -14,7 +14,7 @@ from app.services.extraction_schema_generator import (
     ExtractionSchemaGenerationError,
     generate_extraction_fields,
 )
-from app.services.structured_extraction import extract_structured_fields
+from app.workflows.extraction_workflow import execute_extraction_workflow
 
 logger = logging.getLogger(__name__)
 
@@ -26,13 +26,7 @@ def _build_retrieval_query(fields) -> str:
     seen = set()
 
     for field in fields:
-        candidates = [
-            field.name,
-            field.description,
-            *field.aliases,
-        ]
-
-        for candidate in candidates:
+        for candidate in (field.name, field.description, *field.aliases):
             if not isinstance(candidate, str):
                 continue
 
@@ -54,7 +48,7 @@ async def extract_document_fields(
     payload: ExtractionRequest,
     request: Request,
 ) -> dict:
-    """Extract fields from authorized passages, optionally generating the schema."""
+    """Extract fields through an authorized LangGraph workflow."""
 
     request_id = getattr(request.state, "request_id", "unknown")
     principal = get_authenticated_principal(request)
@@ -62,6 +56,7 @@ async def extract_document_fields(
     settings = request.app.state.settings
 
     fields = payload.fields
+    schema_generation = "explicit"
 
     if fields is None:
         if not settings.extraction_schema_external_data_enabled:
@@ -80,6 +75,7 @@ async def extract_document_fields(
                 payload.query,
                 settings,
             )
+            schema_generation = "automatic"
         except ExtractionSchemaGenerationError as exc:
             logger.warning(
                 "Extraction schema generation failed | request_id=%s",
@@ -91,33 +87,28 @@ async def extract_document_fields(
             ) from exc
 
     try:
-        retrieval_query = _build_retrieval_query(fields)
-
-        if not retrieval_query:
+        if not _build_retrieval_query(fields):
             raise HTTPException(
                 status_code=422,
-                detail="At least one extraction field must contain a searchable name or alias.",
+                detail=(
+                    "At least one extraction field must contain a searchable "
+                    "name or alias."
+                ),
             )
 
-        chunks = await run_in_threadpool(
-            service.search,
-            retrieval_query,
-            principal,
-            payload.top_k,
-        )
-
         result = await run_in_threadpool(
-            extract_structured_fields,
+            execute_extraction_workflow,
+            payload.query,
             fields,
-            chunks,
+            principal,
+            service,
+            payload.top_k,
         )
 
         return {
             **result,
-            "query": payload.query,
-            "results_count": len(chunks),
             "request_id": request_id,
-            "schema_generation": "automatic" if payload.fields is None else "explicit",
+            "schema_generation": schema_generation,
         }
 
     except HTTPException:
