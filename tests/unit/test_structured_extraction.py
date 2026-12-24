@@ -456,3 +456,81 @@ def test_conflicting_values_across_two_documents_preserves_both_sources():
         "operations-policy.pdf",
         "employee-handbook.pdf",
     }
+
+
+def test_extracts_adjacent_label_value_pairs():
+    fields = [
+        ExtractionField(
+            name="Standard Request Processing Target",
+            aliases=["Standard request target"],
+        ),
+        ExtractionField(
+            name="Document Access Request Processing Target",
+            aliases=["Document access request target"],
+        ),
+        ExtractionField(name="Supported Document Formats", aliases=["Supported formats"]),
+        ExtractionField(name="Classification Level", aliases=["Sample document classification"]),
+    ]
+    content = (
+        "Standard request target\nOne business day\n"
+        "Document access request target\nTwo business days\n"
+        "Supported formats\nPDF, TXT, Markdown\n"
+        "Sample document classification\nInternal"
+    )
+    result = extract_structured_fields(fields, [make_chunk(content)])
+
+    assert [item["value"] for item in result["fields"]] == [
+        "One business day",
+        "Two business days",
+        "PDF, TXT, Markdown",
+        "Internal",
+    ]
+    assert result["fields_found"] == 4
+
+
+def test_normalizes_equivalent_working_day_ranges():
+    field = ExtractionField(name="Working Days", aliases=["working days"])
+    result = extract_structured_fields(
+        [field],
+        [
+            make_chunk("The desk is available Monday through Friday."),
+            make_chunk("Monday?Friday, 9:00 AM?5:30 PM IST"),
+        ],
+    )
+
+    assert result["fields"][0]["status"] == "found"
+    assert result["fields"][0]["value"] == "Monday through Friday"
+    assert result["conflicting_fields"] == []
+
+
+def test_ignores_testing_note_when_extracting_desk_name():
+    field = ExtractionField(
+        name="Desk Name",
+        description="Name of the Knowledge Operations desk",
+        aliases=["Knowledge Operations desk"],
+    )
+    result = extract_structured_fields(
+        [field],
+        [
+            make_chunk(
+                "Testing note: A useful retrieval question for this document is: "
+                "What are the Knowledge Operations desk opening hours?\n"
+                "Knowledge Operations Desk"
+            )
+        ],
+    )
+
+    assert result["fields"][0]["status"] == "found"
+    assert result["fields"][0]["value"] == "Knowledge Operations Desk"
+    assert len(result["fields"][0]["candidate_values"]) == 1
+
+
+def test_does_not_confuse_processing_duration_with_working_days():
+    field = ExtractionField(name="Working Days", aliases=["working days"])
+    result = extract_structured_fields(
+        [field],
+        [make_chunk("Document access request target\nTwo business days")],
+    )
+
+    assert result["fields"][0]["status"] == "not_found"
+    assert result["fields"][0]["value"] is None

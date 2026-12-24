@@ -36,6 +36,7 @@ import {
   askDocuments,
   extractDocuments,
   uploadDocument,
+  getUploadProgress,
   getDocuments,
   deleteDocument
 } from "./lib/api";
@@ -98,6 +99,7 @@ function App() {
   const [uploading, setUploading] = useState(false);
   const [uploadResult, setUploadResult] = useState(null);
   const [uploadError, setUploadError] = useState("");
+  const [uploadProgress, setUploadProgress] = useState(null);
   const [dragging, setDragging] = useState(false);
   const [extractionQuery, setExtractionQuery] = useState("");
   const [extractionResult, setExtractionResult] = useState(null);
@@ -110,6 +112,44 @@ function App() {
 
 
   const textareaRef = useRef(null);
+
+  useEffect(() => {
+    const uploadId = uploadProgress?.uploadId;
+    if (!uploading || !uploadId || !instance || !account) return undefined;
+
+    let cancelled = false;
+    let timer;
+
+    async function pollProgress() {
+      try {
+        const progress = await getUploadProgress(instance, account, uploadId);
+        if (cancelled) return;
+
+        setUploadProgress((current) => (
+          current?.uploadId === uploadId
+            ? { ...current, server: progress }
+            : current
+        ));
+
+        if (progress.status === "completed" || progress.status === "failed") {
+          return;
+        }
+      } catch {
+        // The server may not have received the multipart request yet.
+      }
+
+      if (!cancelled) {
+        timer = window.setTimeout(pollProgress, 700);
+      }
+    }
+
+    timer = window.setTimeout(pollProgress, 400);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [uploading, uploadProgress?.uploadId, instance, account]);
 
   const displayName = useMemo(
     () => account?.name || account?.username || "Signed-in user",
@@ -406,9 +446,16 @@ function App() {
       return;
     }
 
+    const uploadId = window.crypto.randomUUID();
+
     setUploading(true);
     setUploadError("");
     setUploadResult(null);
+    setUploadProgress({
+      uploadId,
+      transferPercent: 0,
+      server: null
+    });
 
     try {
       const data = await uploadDocument(
@@ -416,7 +463,17 @@ function App() {
         account,
         file,
         classification,
-        department
+        department,
+        {
+          uploadId,
+          onUploadProgress: (percent) => {
+            setUploadProgress((current) => (
+              current?.uploadId === uploadId
+                ? { ...current, transferPercent: percent }
+                : current
+            ));
+          }
+        }
       );
 
       setUploadResult(data);
@@ -1210,6 +1267,41 @@ function App() {
 
                     {uploadError && (
                       <div className="alert error-alert"><X size={16} /> {uploadError}</div>
+                    )}
+
+                    {uploading && uploadProgress && (
+                      <div className="upload-progress-panel" role="status" aria-live="polite">
+                        <div className="upload-progress-heading">
+                          <strong>
+                            {uploadProgress.transferPercent < 100
+                              ? `Uploading file ? ${uploadProgress.transferPercent}%`
+                              : uploadProgress.server?.message || "Processing document?"}
+                          </strong>
+                          <span>
+                            {uploadProgress.transferPercent < 100
+                              ? "File transfer"
+                              : uploadProgress.server?.chunks_processed
+                                ? `${uploadProgress.server.chunks_processed} chunks persisted`
+                                : "Please keep this page open"}
+                          </span>
+                        </div>
+                        <div
+                          className={`upload-progress-track ${uploadProgress.transferPercent >= 100 ? "indeterminate" : ""}`}
+                          role="progressbar"
+                          aria-label="Document upload progress"
+                          aria-valuemin="0"
+                          aria-valuemax="100"
+                          aria-valuenow={uploadProgress.transferPercent}
+                        >
+                          <span style={{ width: `${uploadProgress.transferPercent}%` }} />
+                        </div>
+                        <div className="upload-progress-stages">
+                          <span className={uploadProgress.transferPercent < 100 ? "current" : "done"}>Upload</span>
+                          <span className={["validating", "extracting"].includes(uploadProgress.server?.stage) ? "current" : ["chunking", "indexing", "completed"].includes(uploadProgress.server?.stage) ? "done" : ""}>Extract</span>
+                          <span className={uploadProgress.server?.stage === "chunking" ? "current" : ["indexing", "completed"].includes(uploadProgress.server?.stage) ? "done" : ""}>Chunk</span>
+                          <span className={uploadProgress.server?.stage === "indexing" ? "current" : uploadProgress.server?.stage === "completed" ? "done" : ""}>Index</span>
+                        </div>
+                      </div>
                     )}
 
                     {uploadResult && (

@@ -18,6 +18,34 @@ from app.services.structured_extraction import extract_structured_fields
 
 logger = logging.getLogger(__name__)
 
+
+def _build_retrieval_query(fields) -> str:
+    """Build a focused semantic-search query from the requested fields."""
+
+    terms = []
+    seen = set()
+
+    for field in fields:
+        candidates = [
+            field.name,
+            field.description,
+            *field.aliases,
+        ]
+
+        for candidate in candidates:
+            if not isinstance(candidate, str):
+                continue
+
+            normalized = " ".join(candidate.split())
+            key = normalized.casefold()
+
+            if normalized and key not in seen:
+                seen.add(key)
+                terms.append(normalized)
+
+    return " ".join(terms)
+
+
 router = APIRouter(prefix="/retrieval", tags=["Structured Extraction"])
 
 
@@ -63,9 +91,17 @@ async def extract_document_fields(
             ) from exc
 
     try:
+        retrieval_query = _build_retrieval_query(fields)
+
+        if not retrieval_query:
+            raise HTTPException(
+                status_code=422,
+                detail="At least one extraction field must contain a searchable name or alias.",
+            )
+
         chunks = await run_in_threadpool(
             service.search,
-            payload.query,
+            retrieval_query,
             principal,
             payload.top_k,
         )

@@ -1,6 +1,7 @@
 """Document ingestion orchestration service."""
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
@@ -47,6 +48,7 @@ class DocumentIngestionService:
         *,
         security_metadata: DocumentSecurityMetadata,
         cancellation_event: Event | None = None,
+        progress_callback: Callable[[str, int], None] | None = None,
     ) -> IngestionResult:
         """Ingest one supported document using an explicit access policy."""
 
@@ -54,6 +56,9 @@ class DocumentIngestionService:
 
         if not isinstance(security_metadata, DocumentSecurityMetadata):
             raise ValueError("Explicit DocumentSecurityMetadata is required for ingestion.")
+
+        if progress_callback is not None:
+            progress_callback("extracting", 0)
 
         loaded_documents = iter_loaded_documents(
             file_path,
@@ -92,12 +97,19 @@ class DocumentIngestionService:
                     settings=self.settings,
                 ):
                     expected_chunk_count += 1
+                    if progress_callback is not None:
+                        progress_callback("chunking", expected_chunk_count)
                     yield chunk
 
         try:
             stored_count = self.vector_store.add_chunks(
                 chunk_stream(),
                 cancellation_event=cancellation_event,
+                progress_callback=(
+                    lambda count: progress_callback("indexing", count)
+                    if progress_callback is not None
+                    else None
+                ),
             )
         except VectorStoreError as exc:
             if isinstance(exc.__cause__, DocumentLoadError):

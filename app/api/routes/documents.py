@@ -4,8 +4,10 @@ import asyncio
 import logging
 import tempfile
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
+from time import monotonic
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel
@@ -27,6 +29,41 @@ from app.services.ingestion_service import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
+
+_UPLOAD_PROGRESS: dict[str, dict] = {}
+_UPLOAD_PROGRESS_LOCK = Lock()
+_UPLOAD_PROGRESS_TTL_SECONDS = 3600
+
+
+def _set_upload_progress(
+    upload_id: str,
+    owner_id: str,
+    *,
+    status: str,
+    stage: str,
+    chunks_processed: int = 0,
+    message: str = "",
+) -> None:
+    if not upload_id:
+        return
+
+    now = monotonic()
+    with _UPLOAD_PROGRESS_LOCK:
+        expired = [
+            key for key, value in _UPLOAD_PROGRESS.items()
+            if now - value["updated_at"] > _UPLOAD_PROGRESS_TTL_SECONDS
+        ]
+        for key in expired:
+            _UPLOAD_PROGRESS.pop(key, None)
+
+        _UPLOAD_PROGRESS[upload_id] = {
+            "owner_id": owner_id,
+            "status": status,
+            "stage": stage,
+            "chunks_processed": chunks_processed,
+            "message": message,
+            "updated_at": now,
+        }
 
 
 class IngestionResponse(BaseModel):
@@ -105,6 +142,7 @@ async def upload_document(
     file: Annotated[UploadFile, File()],
     classification: Annotated[str, Form()],
     department: Annotated[str, Form()] = "",
+    upload_id: Annotated[str, Form()] = "",
 ) -> IngestionResponse:
     """Validate, classify, and ingest one PDF, TXT, or Markdown file."""
 
@@ -123,6 +161,15 @@ async def upload_document(
             detail="Authentication is required for document upload.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    if upload_id:
+        try:
+            upload_id = str(UUID(upload_id))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail="A valid upload identifier is required.",
+            ) from exc
 
     filename = file.filename or ""
 
@@ -173,6 +220,15 @@ async def upload_document(
     maximum_bytes = settings.max_upload_size_mb * 1024 * 1024
     total_bytes = 0
 
+    if upload_id:
+        _set_upload_progress(
+            upload_id,
+            principal.user_id,
+            status="processing",
+            stage="receiving",
+            message="Upload received. Preparing document.",
+        )
+
     try:
         with tempfile.TemporaryDirectory(prefix="eka-upload-") as directory:
             temporary_path = Path(directory) / filename
@@ -200,7 +256,31 @@ async def upload_document(
                     detail="Uploaded document is empty.",
                 )
 
+            if upload_id:
+                _set_upload_progress(
+                    upload_id,
+                    principal.user_id,
+                    status="processing",
+                    stage="extracting",
+                    message="File received. Extracting document content.",
+                )
+
             cancellation_event = Event()
+
+            def report_progress(stage: str, chunks_processed: int) -> None:
+                messages = {
+                    "extracting": "Extracting document text.",
+                    "chunking": "Splitting text into semantic chunks.",
+                    "indexing": "Embedding and persisting chunks in ChromaDB.",
+                }
+                _set_upload_progress(
+                    upload_id,
+                    principal.user_id,
+                    status="processing",
+                    stage=stage,
+                    chunks_processed=chunks_processed,
+                    message=messages.get(stage, "Processing document."),
+                )
 
             worker_task = asyncio.create_task(
                 run_in_threadpool(
@@ -208,6 +288,7 @@ async def upload_document(
                     temporary_path,
                     security_metadata=security_metadata,
                     cancellation_event=cancellation_event,
+                    progress_callback=report_progress if upload_id else None,
                 )
             )
 
@@ -226,6 +307,16 @@ async def upload_document(
                 monitor_task.cancel()
                 await asyncio.gather(monitor_task, return_exceptions=True)
 
+        if upload_id:
+            _set_upload_progress(
+                upload_id,
+                principal.user_id,
+                status="completed",
+                stage="completed",
+                chunks_processed=result.chunks_created,
+                message="Document successfully indexed.",
+            )
+
         return IngestionResponse(
             status="ingested",
             document_id=result.document_id,
@@ -237,13 +328,37 @@ async def upload_document(
         )
 
     except HTTPException:
+        if upload_id:
+            _set_upload_progress(
+                upload_id,
+                principal.user_id,
+                status="failed",
+                stage="failed",
+                message="Upload could not be completed.",
+            )
         raise
     except DocumentLoadError as exc:
+        if upload_id:
+            _set_upload_progress(
+                upload_id,
+                principal.user_id,
+                status="failed",
+                stage="failed",
+                message="Document validation or extraction failed.",
+            )
         raise HTTPException(
             status_code=400,
             detail=str(exc),
         ) from exc
     except (VectorStoreError, IngestionError, EmbeddingError) as exc:
+        if upload_id:
+            _set_upload_progress(
+                upload_id,
+                principal.user_id,
+                status="failed",
+                stage="failed",
+                message="Document indexing failed.",
+            )
         logger.exception(
             "Document ingestion failed | request_id=%s | error_type=%s",
             request_id,
@@ -254,6 +369,14 @@ async def upload_document(
             detail="Document ingestion could not be completed.",
         ) from exc
     except Exception as exc:
+        if upload_id:
+            _set_upload_progress(
+                upload_id,
+                principal.user_id,
+                status="failed",
+                stage="failed",
+                message="An unexpected ingestion error occurred.",
+            )
         logger.exception(
             "Unexpected document ingestion error | request_id=%s | error_type=%s",
             request_id,
@@ -265,6 +388,56 @@ async def upload_document(
         ) from exc
     finally:
         await file.close()
+
+
+@router.get("/upload-progress/{upload_id}")
+async def get_upload_progress(
+    upload_id: str,
+    request: Request,
+) -> dict[str, str | int]:
+    """Return progress only to the authenticated owner of an upload."""
+
+    principal = getattr(request.state, "principal", None)
+
+    if (
+        principal is None
+        or getattr(principal, "is_authenticated", False) is not True
+        or not isinstance(getattr(principal, "user_id", None), str)
+        or not principal.user_id.strip()
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication is required to view upload progress.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    try:
+        normalized_id = str(UUID(upload_id))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(
+            status_code=404,
+            detail="Upload progress not found.",
+        ) from exc
+
+    with _UPLOAD_PROGRESS_LOCK:
+        record = _UPLOAD_PROGRESS.get(normalized_id)
+
+        if (
+            record is None
+            or monotonic() - record["updated_at"] > _UPLOAD_PROGRESS_TTL_SECONDS
+            or record["owner_id"] != principal.user_id
+        ):
+            raise HTTPException(
+                status_code=404,
+                detail="Upload progress not found.",
+            )
+
+        return {
+            "status": record["status"],
+            "stage": record["stage"],
+            "chunks_processed": record["chunks_processed"],
+            "message": record["message"],
+        }
 
 
 @router.get("", response_model=DocumentListResponse)

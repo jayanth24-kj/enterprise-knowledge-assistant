@@ -2,7 +2,7 @@
 
 import logging
 import math
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
@@ -191,6 +191,7 @@ class ChromaVectorStore:
         chunks: Iterable[DocumentChunk],
         *,
         cancellation_event: Event | None = None,
+        progress_callback: Callable[[int], None] | None = None,
     ) -> int:
         """Persist an iterable in bounded batches with ingestion rollback."""
 
@@ -295,6 +296,14 @@ class ChromaVectorStore:
                     metadatas=new_metadatas,
                 )
                 metrics["chroma_write_seconds"] += perf_counter() - write_started
+
+            if progress_callback is not None:
+                try:
+                    progress_callback(processed_count + len(items))
+                except Exception:
+                    logging.getLogger(__name__).exception(
+                        "Ingestion progress callback failed."
+                    )
 
             logging.getLogger(__name__).info(
                 "ChromaDB ingestion batch completed",

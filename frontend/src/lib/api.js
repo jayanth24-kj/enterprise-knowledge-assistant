@@ -6,20 +6,38 @@ const api = axios.create({
   timeout: 90000
 });
 
-export async function uploadDocument(instance, account, file, classification, department) {
+export async function uploadDocument(instance, account, file, classification, department, options = {}) {
   const token = await getAccessToken(instance, account);
   const form = new FormData();
 
   form.append("file", file);
   form.append("classification", classification);
   form.append("department", department || "");
+  if (options.uploadId) {
+    form.append("upload_id", options.uploadId);
+  }
 
   const response = await api.post("/documents/upload", form, {
     headers: {
       Authorization: `Bearer ${token}`
+    },
+    onUploadProgress: (event) => {
+      if (event.total && typeof options.onUploadProgress === "function") {
+        const percent = Math.min(100, Math.round((event.loaded / event.total) * 100));
+        options.onUploadProgress(percent);
+      }
     }
   });
 
+  return response.data;
+}
+
+export async function getUploadProgress(instance, account, uploadId) {
+  const token = await getAccessToken(instance, account);
+  const response = await api.get(
+    `/documents/upload-progress/${encodeURIComponent(uploadId)}`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
   return response.data;
 }
 

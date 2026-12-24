@@ -879,3 +879,80 @@ def test_extract_isolates_private_documents_between_users(
         other_user = "bob" if user_id == "alice" else "alice"
 
         assert all(other_user not in str(item) for item in evidence)
+
+def test_extract_automatic_schema_searches_using_field_definitions(
+    client: TestClient,
+    monkeypatch,
+) -> None:
+    from app.api.routes import extraction as extraction_route
+    from app.schemas.extraction import ExtractionField
+
+    authenticate(client, UserPrincipal(user_id="employee-1"))
+    app.state.settings = app.state.settings.model_copy(
+        update={"extraction_schema_external_data_enabled": True}
+    )
+
+    captured = {}
+
+    def fake_generation(query, settings):
+        captured["original_query"] = query
+        return [
+            ExtractionField(
+                name="Employee name",
+                description="The employee's full name",
+                aliases=["employee full name"],
+            ),
+            ExtractionField(
+                name="Employee ID",
+                description="The employee's unique identifier",
+                aliases=["employee identifier"],
+            ),
+        ]
+
+    class FakeService:
+        def search(self, query, principal, top_k):
+            captured["retrieval_query"] = query
+            captured["principal"] = principal
+            captured["top_k"] = top_k
+            return []
+
+    monkeypatch.setattr(
+        extraction_route,
+        "generate_extraction_fields",
+        fake_generation,
+    )
+    monkeypatch.setattr(
+        extraction_route,
+        "get_retrieval_service",
+        lambda request: FakeService(),
+    )
+
+    original_query = (
+        "Extract the following information from the document: "
+        "the employee name and employee ID. "
+        "For each item, provide supporting evidence. "
+        "Do not guess or infer missing information."
+    )
+
+    response = client.post(
+        "/retrieval/extract",
+        json={"query": original_query},
+    )
+
+    assert response.status_code == 200
+    assert captured["original_query"] == original_query
+    assert captured["retrieval_query"] != original_query
+
+    retrieval_query = captured["retrieval_query"].casefold()
+    assert "employee name" in retrieval_query
+    assert "employee full name" in retrieval_query
+    assert "employee id" in retrieval_query
+    assert "employee identifier" in retrieval_query
+    assert "do not guess" not in retrieval_query
+
+    assert captured["principal"].user_id == "employee-1"
+    assert captured["top_k"] == 5
+
+    data = response.json()
+    assert data["schema_generation"] == "automatic"
+    assert data["results_count"] == 0

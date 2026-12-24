@@ -6,116 +6,133 @@ from app.schemas.extraction import ExtractionField
 
 _PATTERNS = {
     "date": re.compile(
-        r"\b(?:"
-        r"\d{1,2}[/-]\d{1,2}[/-]\d{2,4}"
-        r"|(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|"
+        r"\b(?:\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|"
+        r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|"
         r"Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|"
-        r"Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2},?\s+\d{4}"
-        r")\b",
+        r"Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2},?\s+\d{4})\b",
         re.IGNORECASE,
     ),
     "time": re.compile(
-        r"\b(?:"
-        r"(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*(?:AM|PM|IST|UTC))?"
-        r"|(?:0?[1-9]|1[0-2])(?::[0-5]\d)?\s*(?:AM|PM)"
-        r")\b",
+        r"\b(?:(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*(?:AM|PM|IST|UTC))?"
+        r"|(?:0?[1-9]|1[0-2])(?::[0-5]\d)?\s*(?:AM|PM))\b",
         re.IGNORECASE,
     ),
     "number": re.compile(r"\b\d+(?:,\d{3})*(?:\.\d+)?\b"),
     "currency": re.compile(
-        r"(?:₹|INR\b|USD\b|\$)\s?\d+(?:,\d{3})*(?:\.\d{1,2})?",
+        r"(?:\u20b9|INR\b|USD\b|\$)\s?\d+(?:,\d{3})*(?:\.\d{1,2})?",
         re.IGNORECASE,
     ),
-    "email": re.compile(
-        r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
-        re.IGNORECASE,
-    ),
+    "email": re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE),
     "phone": re.compile(r"(?<!\w)(?:\+?\d[\d\s().-]{7,}\d)(?!\w)"),
 }
 
 _DAY = r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"
-
 _DAY_RANGE = re.compile(
-    rf"\b{_DAY}\s*(?:through|to|[-–—])\s*{_DAY}\b",
-    re.IGNORECASE,
+    rf"\b{_DAY}\s*(?:through|to|[-\u2013\u2014])\s*{_DAY}\b", re.IGNORECASE
 )
-
 _DAY_LIST = re.compile(
     rf"\b{_DAY}(?:\s*,\s*{_DAY})+(?:\s*(?:and|&)\s*{_DAY})?\b",
     re.IGNORECASE,
 )
-
 _TIME_RANGE = re.compile(
-    r"\bfrom\s+"
-    r"(?P<start>(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*(?:AM|PM|IST|UTC))?"
+    r"\bfrom\s+(?P<start>(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*(?:AM|PM|IST|UTC))?"
     r"|(?:0?[1-9]|1[0-2])(?::[0-5]\d)?\s*(?:AM|PM))"
-    r"\s+to\s+"
-    r"(?P<end>(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*(?:AM|PM|IST|UTC))?"
+    r"\s+to\s+(?P<end>(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*(?:AM|PM|IST|UTC))?"
     r"|(?:0?[1-9]|1[0-2])(?::[0-5]\d)?\s*(?:AM|PM))",
     re.IGNORECASE,
 )
-
 _TIME_ZONE = re.compile(
-    r"\b(?:"
-    r"India Standard Time|Coordinated Universal Time|Greenwich Mean Time|"
+    r"\b(?:India Standard Time|Coordinated Universal Time|Greenwich Mean Time|"
     r"Pacific Standard Time|Pacific Daylight Time|Eastern Standard Time|"
     r"Eastern Daylight Time|Central Standard Time|Central European Time|"
-    r"Australian Eastern Standard Time|UTC|GMT|IST|PST|PDT|EST|EDT|CST|"
-    r"CEST|AEST"
-    r")\b",
+    r"Australian Eastern Standard Time|UTC|GMT|IST|PST|PDT|EST|EDT|CST|CEST|AEST)\b",
+    re.IGNORECASE,
+)
+_DURATION = re.compile(
+    r"\b(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+"
+    r"(?:business|working|calendar)\s+days?\b",
+    re.IGNORECASE,
+)
+_FORMATS = re.compile(
+    r"\b(?:PDF|TXT|Markdown|DOCX?|XLSX?|PPTX?|CSV|JSON|HTML|XML)\b",
     re.IGNORECASE,
 )
 
 
 def _sentences(content: str) -> list[str]:
-    return [item.strip() for item in re.split(r"(?<=[.!?])\s+|\n+", content) if item.strip()]
+    return [
+        item.strip()
+        for item in re.split(r"(?<=[.!?])\s+|\n+", content)
+        if item.strip()
+    ]
 
 
 def _field_context(field: ExtractionField) -> str:
     return " ".join([field.name, field.description or "", *(field.aliases or [])]).casefold()
 
 
-def _semantic_value(field: ExtractionField, sentence: str) -> str | None:
+def _field_kind(field: ExtractionField) -> str | None:
     context = _field_context(field)
 
+    if re.search(r"\b(working days|work days|available days|operating days|weekdays)\b", context):
+        return "days"
+    if re.search(r"\b(opening hours|operating hours|business hours)\b", context):
+        return "hours"
     if re.search(r"\b(time zone|timezone)\b", context):
-        match = _TIME_ZONE.search(sentence)
-        if match:
-            return match.group(0).strip()
-
+        return "timezone"
     if re.search(
-        r"\b(opening hours|operating hours|business hours)\b",
+        r"\b(standard request|document access request).{0,50}(target|processing)",
         context,
     ):
+        return "duration"
+    if re.search(
+        r"\b(supported formats|supported document formats|file formats|document formats)\b",
+        context,
+    ):
+        return "formats"
+    if re.search(r"\b(classification level|document classification|classification)\b", context):
+        return "classification"
+    if re.search(
+        r"\b(desk name|name of (?:the )?(?:knowledge operations )?desk|service desk name)\b",
+        context,
+    ):
+        return "desk_name"
+    return None
+
+
+def _semantic_value(field: ExtractionField, sentence: str) -> str | None:
+    context = _field_context(field)
+    kind = _field_kind(field)
+
+    if kind == "timezone":
+        match = _TIME_ZONE.search(sentence)
+        return match.group(0).strip() if match else None
+
+    if kind == "hours":
         time_range = _TIME_RANGE.search(sentence)
         if time_range:
             return f"{time_range.group('start').strip()} to {time_range.group('end').strip()}"
+
+    if kind == "days":
+        match = _DAY_RANGE.search(sentence) or _DAY_LIST.search(sentence)
+        if match:
+            value = match.group(0).strip()
+            value = re.sub(r"\s*[-\u2013\u2014]\s*", " through ", value)
+            value = re.sub(r"\s+(?:to)\s+", " through ", value, flags=re.IGNORECASE)
+            return value
 
     if field.value_type == "time":
         time_range = _TIME_RANGE.search(sentence)
         if time_range:
             if re.search(r"\b(closing|closed|end|ending|finish|until)\b", context):
                 return time_range.group("end").strip()
-
             if re.search(r"\b(opening|opens|start|starting|begin)\b", context):
                 return time_range.group("start").strip()
-
-    if field.value_type == "text" and re.search(
-        r"\b(working days|work days|business days|weekdays|operating days)\b",
-        context,
-    ):
-        match = _DAY_RANGE.search(sentence) or _DAY_LIST.search(sentence)
-        if match:
-            return match.group(0).strip()
 
     return None
 
 
-def _extract_value(
-    value_type: str,
-    sentence: str,
-    matched_alias: str | None = None,
-) -> str | None:
+def _extract_value(value_type: str, sentence: str, matched_alias: str | None = None) -> str | None:
     if value_type == "text":
         return sentence
 
@@ -127,20 +144,21 @@ def _extract_value(
     if not matches:
         return None
 
-    if value_type == "time" and matched_alias:
-        if matched_alias.strip().casefold() == "to":
-            return matches[-1].group(0).strip()
+    if value_type == "time" and matched_alias and matched_alias.strip().casefold() == "to":
+        return matches[-1].group(0).strip()
 
     return matches[0].group(0).strip()
 
 
 def _value_key(value: str) -> str:
-    """Normalize values for comparison without changing displayed values."""
-    return " ".join(value.split()).casefold()
+    """Normalize equivalent values for comparison."""
+    normalized = " ".join(value.split()).casefold()
+    normalized = re.sub(r"\s*[-\u2013\u2014]\s*", " through ", normalized)
+    normalized = re.sub(r"\s+to\s+", " through ", normalized)
+    return " ".join(normalized.split())
 
 
 def _evidence_key(evidence: dict) -> tuple:
-    """Identify repeated evidence across overlapping retrieved chunks."""
     return (
         evidence["document_id"],
         evidence["page_number"],
@@ -152,14 +170,41 @@ def _evidence_sort_key(evidence: dict) -> float:
     return evidence["relevance_score"]
 
 
-def _extract_field_candidates(
+def _adjacent_value(
     field: ExtractionField,
-    chunks: list,
-) -> tuple[list[dict], int]:
+    lines: list[str],
+    index: int,
+) -> tuple[str, str] | None:
+    """Extract values presented on the line immediately after a field label."""
+    kind = _field_kind(field)
+    line = lines[index].strip()
+    next_line = lines[index + 1].strip() if index + 1 < len(lines) else ""
+
+    if not next_line:
+        return None
+
+    if kind == "duration" and _DURATION.search(next_line):
+        return _DURATION.search(next_line).group(0), f"{line}: {next_line}"
+
+    if kind == "formats" and _FORMATS.search(next_line):
+        formats = [match.group(0).upper() if match.group(0).casefold() != "markdown"
+                   else "Markdown" for match in _FORMATS.finditer(next_line)]
+        return ", ".join(formats), f"{line}: {next_line}"
+
+    if kind == "classification":
+        match = re.fullmatch(r"(Public|Internal|Confidential|Restricted)", next_line, re.IGNORECASE)
+        if match:
+            return match.group(0).capitalize(), f"{line}: {next_line}"
+
+    return None
+
+
+def _extract_field_candidates(field: ExtractionField, chunks: list) -> tuple[list[dict], int]:
     aliases = field.aliases or [field.name]
     candidates: dict[str, dict] = {}
     seen_evidence: set[tuple] = set()
     duplicate_count = 0
+    kind = _field_kind(field)
 
     for chunk in chunks:
         content = getattr(chunk, "content", "")
@@ -168,7 +213,54 @@ def _extract_field_candidates(
         if not isinstance(content, str) or not isinstance(metadata, dict):
             continue
 
+        lines = content.splitlines()
+
+        # Only a matching label may trigger adjacent-line extraction.
+        for index, line in enumerate(lines):
+            matched_alias = next(
+                (
+                    alias
+                    for alias in aliases
+                    if re.search(re.escape(alias), line, re.IGNORECASE)
+                ),
+                None,
+            )
+            if not matched_alias:
+                continue
+
+            adjacent = _adjacent_value(field, lines, index)
+            if adjacent is None:
+                continue
+
+            value, evidence_text = adjacent
+            evidence = {
+                "text": evidence_text,
+                "document_id": str(metadata.get("document_id", "")),
+                "source": metadata.get("source"),
+                "file_type": metadata.get("file_type"),
+                "chunk_id": metadata.get("chunk_id"),
+                "page_number": metadata.get("page_number"),
+                "relevance_score": float(getattr(chunk, "relevance_score", 0.0)),
+                "matched_alias": matched_alias,
+            }
+            evidence_key = _evidence_key(evidence)
+            if evidence_key in seen_evidence:
+                duplicate_count += 1
+                continue
+            seen_evidence.add(evidence_key)
+
+            key = _value_key(value)
+            candidates.setdefault(key, {"value": value, "evidence": []})
+            candidates[key]["evidence"].append(evidence)
+
         for sentence in _sentences(content):
+            if re.match(
+                r"^\s*(?:testing note|retrieval question)\s*:",
+                sentence,
+                re.IGNORECASE,
+            ):
+                continue
+
             matched_alias = next(
                 (
                     alias
@@ -179,34 +271,34 @@ def _extract_field_candidates(
             )
 
             value = None
-            context = _field_context(field)
-            is_hours_field = bool(
-                re.search(
-                    r"\b(opening hours|operating hours|business hours)\b",
-                    context,
-                )
-            )
-            is_timezone_field = bool(re.search(r"\b(time zone|timezone)\b", context))
-
-            # Semantic fields require a value of the expected shape.
-            # A heading or coincidental alias match is not sufficient evidence.
-            if is_hours_field or is_timezone_field:
+            if kind in {"hours", "timezone", "days"}:
                 value = _semantic_value(field, sentence)
-                if value is None:
-                    continue
-            else:
-                if matched_alias is not None:
+            elif kind == "desk_name":
+                if re.fullmatch(
+                    r"[A-Z][A-Za-z0-9&' -]{1,70}\bDesk\b",
+                    sentence.strip(),
+                ):
+                    value = sentence.strip()
+                elif matched_alias and re.match(
+                    r"^\s*(?:desk name|service desk name)\s*:",
+                    sentence,
+                    re.IGNORECASE,
+                ):
+                    value = sentence.split(":", 1)[1].strip() or None
+            elif field.value_type == "time":
+                value = _semantic_value(field, sentence)
+                if value is None and matched_alias:
                     value = _extract_value(
-                        field.value_type,
-                        sentence,
-                        matched_alias,
+                        field.value_type, sentence, matched_alias
                     )
+            elif matched_alias:
+                # A label by itself is not a value. Structured fields are
+                # extracted from their adjacent value line above.
+                if kind not in {"duration", "formats", "classification"}:
+                    value = _extract_value(field.value_type, sentence, matched_alias)
 
-                if value is None:
-                    value = _semantic_value(field, sentence)
-
-                if value is None:
-                    continue
+            if value is None:
+                continue
 
             evidence = {
                 "text": sentence,
@@ -218,64 +310,40 @@ def _extract_field_candidates(
                 "relevance_score": float(getattr(chunk, "relevance_score", 0.0)),
                 "matched_alias": matched_alias,
             }
-
             evidence_key = _evidence_key(evidence)
-
             if evidence_key in seen_evidence:
                 duplicate_count += 1
                 continue
-
             seen_evidence.add(evidence_key)
+
             key = _value_key(value)
-
-            if key not in candidates:
-                candidates[key] = {
-                    "value": value,
-                    "evidence": [],
-                }
-
+            candidates.setdefault(key, {"value": value, "evidence": []})
             candidates[key]["evidence"].append(evidence)
 
     ordered = list(candidates.values())
-
     for candidate in ordered:
-        candidate["evidence"].sort(
-            key=_evidence_sort_key,
-            reverse=True,
-        )
-
+        candidate["evidence"].sort(key=_evidence_sort_key, reverse=True)
     ordered.sort(
-        key=lambda candidate: candidate["evidence"][0]["relevance_score"],
+        key=lambda item: item["evidence"][0]["relevance_score"],
         reverse=True,
     )
-
     return ordered, duplicate_count
 
 
-def extract_structured_fields(
-    fields: list[ExtractionField],
-    chunks: list,
-) -> dict:
+def extract_structured_fields(fields: list[ExtractionField], chunks: list) -> dict:
     """Extract values, detect conflicts and preserve supporting evidence."""
     extracted = []
 
     for field in fields:
-        candidates, duplicate_count = _extract_field_candidates(
-            field,
-            chunks,
-        )
-
+        candidates, duplicate_count = _extract_field_candidates(field, chunks)
         conflicting = len(candidates) > 1
 
         if conflicting:
-            field_status = "conflict"
-            value = None
+            field_status, value = "conflict", None
         elif candidates:
-            field_status = "found"
-            value = candidates[0]["value"]
+            field_status, value = "found", candidates[0]["value"]
         else:
-            field_status = "not_found"
-            value = None
+            field_status, value = "not_found", None
 
         candidate_values = [
             {
@@ -285,27 +353,19 @@ def extract_structured_fields(
             }
             for candidate in candidates
         ]
+        all_evidence = [item for candidate in candidates for item in candidate["evidence"]]
+        all_evidence.sort(key=_evidence_sort_key, reverse=True)
 
-        all_evidence = [evidence for candidate in candidates for evidence in candidate["evidence"]]
-        all_evidence.sort(
-            key=_evidence_sort_key,
-            reverse=True,
-        )
-
-        extracted.append(
-            {
-                "field": field.name,
-                "value_type": field.value_type,
-                "value": value,
-                "status": field_status,
-                "candidate_values": candidate_values,
-                "conflicting_values": (
-                    [candidate["value"] for candidate in candidates] if conflicting else []
-                ),
-                "duplicate_evidence_count": duplicate_count,
-                "evidence": all_evidence[:10],
-            }
-        )
+        extracted.append({
+            "field": field.name,
+            "value_type": field.value_type,
+            "value": value,
+            "status": field_status,
+            "candidate_values": candidate_values,
+            "conflicting_values": [item["value"] for item in candidates] if conflicting else [],
+            "duplicate_evidence_count": duplicate_count,
+            "evidence": all_evidence[:10],
+        })
 
     found_count = sum(item["status"] == "found" for item in extracted)
     conflict_fields = [item["field"] for item in extracted if item["status"] == "conflict"]

@@ -193,13 +193,15 @@ def test_uploaded_document_owner_comes_from_authenticated_principal(
         file_path,
         security_metadata,
         cancellation_event=None,
+        progress_callback=None,
     ):
         captured["security_metadata"] = security_metadata
         return original(
             self,
             file_path,
             security_metadata=security_metadata,
-                cancellation_event=cancellation_event,
+            cancellation_event=cancellation_event,
+            progress_callback=progress_callback,
         )
 
     monkeypatch.setattr(
