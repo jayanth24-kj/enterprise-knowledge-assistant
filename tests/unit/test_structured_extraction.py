@@ -494,13 +494,14 @@ def test_normalizes_equivalent_working_day_ranges():
         [field],
         [
             make_chunk("The desk is available Monday through Friday."),
-            make_chunk("Monday?Friday, 9:00 AM?5:30 PM IST"),
+            make_chunk("Monday\u2013Friday, 9:00 AM\u20135:30 PM IST"),
         ],
     )
 
     assert result["fields"][0]["status"] == "found"
     assert result["fields"][0]["value"] == "Monday through Friday"
     assert result["conflicting_fields"] == []
+    assert result["fields"][0]["candidate_values"][0]["evidence_count"] == 2
 
 
 def test_ignores_testing_note_when_extracting_desk_name():
