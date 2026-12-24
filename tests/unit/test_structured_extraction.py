@@ -1,0 +1,458 @@
+"""Regression tests for deterministic structured extraction."""
+
+from types import SimpleNamespace
+
+from app.schemas.extraction import ExtractionField
+from app.services.structured_extraction import extract_structured_fields
+
+OPERATING_HOURS = (
+    "The fictional Knowledge Operations desk is available Monday through "
+    "Friday, from 9:00 AM to 5:30 PM India Standard Time. "
+    "The desk is closed on Saturdays, Sundays, and published company holidays."
+)
+
+
+def make_chunk(content):
+    return SimpleNamespace(
+        content=content,
+        metadata={
+            "document_id": "document-1",
+            "source": "operations.pdf",
+            "file_type": "pdf",
+            "chunk_id": "chunk-1",
+            "page_number": 1,
+        },
+        relevance_score=0.82,
+    )
+
+
+def test_extracts_opening_time_from_operating_hours_range():
+    fields = [
+        ExtractionField(
+            name="Opening time",
+            value_type="time",
+            aliases=["opening time"],
+        )
+    ]
+
+    result = extract_structured_fields(
+        fields,
+        [make_chunk(OPERATING_HOURS)],
+    )
+
+    assert result["fields"][0]["value"] == "9:00 AM"
+    assert result["fields"][0]["status"] == "found"
+
+
+def test_extracts_closing_time_from_operating_hours_range():
+    fields = [
+        ExtractionField(
+            name="Closing time",
+            value_type="time",
+            aliases=["closing time"],
+        )
+    ]
+
+    result = extract_structured_fields(
+        fields,
+        [make_chunk(OPERATING_HOURS)],
+    )
+
+    assert result["fields"][0]["value"] == "5:30 PM"
+    assert result["fields"][0]["status"] == "found"
+
+
+def test_extracts_working_day_range_without_literal_alias():
+    fields = [
+        ExtractionField(
+            name="Working days",
+            value_type="text",
+            aliases=["working days"],
+        )
+    ]
+
+    result = extract_structured_fields(
+        fields,
+        [make_chunk(OPERATING_HOURS)],
+    )
+
+    assert result["fields"][0]["value"] == "Monday through Friday"
+    assert result["fields"][0]["status"] == "found"
+
+
+def test_extracts_all_three_operating_hours_fields():
+    fields = [
+        ExtractionField(
+            name="Opening time",
+            value_type="time",
+            aliases=["opening time"],
+        ),
+        ExtractionField(
+            name="Closing time",
+            value_type="time",
+            aliases=["closing time"],
+        ),
+        ExtractionField(
+            name="Working days",
+            value_type="text",
+            aliases=["working days"],
+        ),
+    ]
+
+    result = extract_structured_fields(
+        fields,
+        [make_chunk(OPERATING_HOURS)],
+    )
+
+    assert result["status"] == "complete"
+    assert result["fields_found"] == 3
+    assert result["missing_fields"] == []
+    assert [item["value"] for item in result["fields"]] == [
+        "9:00 AM",
+        "5:30 PM",
+        "Monday through Friday",
+    ]
+
+    for item in result["fields"]:
+        assert item["evidence"]
+        assert OPERATING_HOURS.split(". ")[0] in item["evidence"][0]["text"]
+
+
+def test_preserves_existing_alias_based_opening_time_extraction():
+    fields = [
+        ExtractionField(
+            name="Opening time",
+            value_type="time",
+            aliases=["opens"],
+        )
+    ]
+
+    result = extract_structured_fields(
+        fields,
+        [make_chunk("Test fact A: The desk opens at 9:00 AM IST.")],
+    )
+
+    assert result["fields"][0]["value"] == "9:00 AM"
+    assert result["fields"][0]["evidence"][0]["matched_alias"] == "opens"
+
+
+def test_does_not_invent_working_days_when_no_day_range_exists():
+    fields = [
+        ExtractionField(
+            name="Working days",
+            value_type="text",
+            aliases=["working days"],
+        )
+    ]
+
+    result = extract_structured_fields(
+        fields,
+        [make_chunk("The desk opens at 9:00 AM and closes at 5:30 PM.")],
+    )
+
+    assert result["fields"][0]["value"] is None
+    assert result["fields"][0]["status"] == "not_found"
+
+
+def test_detects_conflicting_values_in_different_passages():
+    fields = [
+        ExtractionField(
+            name="Closing time",
+            value_type="time",
+            aliases=["closing time"],
+        )
+    ]
+
+    chunks = [
+        make_chunk("The desk closing time is 5:30 PM."),
+        make_chunk("The desk closing time is 6:00 PM."),
+    ]
+
+    result = extract_structured_fields(fields, chunks)
+    item = result["fields"][0]
+
+    assert result["status"] == "conflict"
+    assert result["conflicting_fields"] == ["Closing time"]
+    assert item["status"] == "conflict"
+    assert item["value"] is None
+    assert set(item["conflicting_values"]) == {"5:30 PM", "6:00 PM"}
+    assert len(item["candidate_values"]) == 2
+    assert len(item["evidence"]) == 2
+
+
+def test_preserves_multiple_supporting_passages_for_same_value():
+    fields = [
+        ExtractionField(
+            name="Closing time",
+            value_type="time",
+            aliases=["closing time"],
+        )
+    ]
+
+    chunks = [
+        make_chunk("The desk closing time is 5:30 PM."),
+        make_chunk("The official closing time is 5:30 PM."),
+    ]
+
+    result = extract_structured_fields(fields, chunks)
+    item = result["fields"][0]
+
+    assert result["status"] == "complete"
+    assert item["status"] == "found"
+    assert item["value"] == "5:30 PM"
+    assert len(item["candidate_values"]) == 1
+    assert item["candidate_values"][0]["evidence_count"] == 2
+    assert len(item["evidence"]) == 2
+
+
+def test_deduplicates_identical_evidence_from_overlapping_chunks():
+    fields = [
+        ExtractionField(
+            name="Closing time",
+            value_type="time",
+            aliases=["closing time"],
+        )
+    ]
+
+    sentence = "The desk closing time is 5:30 PM."
+    first = make_chunk(sentence)
+    second = make_chunk(sentence)
+    second.metadata["chunk_id"] = "chunk-2"
+
+    result = extract_structured_fields(fields, [first, second])
+    item = result["fields"][0]
+
+    assert item["status"] == "found"
+    assert item["value"] == "5:30 PM"
+    assert len(item["evidence"]) == 1
+    assert item["duplicate_evidence_count"] == 1
+
+
+def test_ranks_candidate_evidence_by_relevance():
+    fields = [
+        ExtractionField(
+            name="Closing time",
+            value_type="time",
+            aliases=["closing time"],
+        )
+    ]
+
+    low = make_chunk("The desk closing time is 5:30 PM.")
+    low.relevance_score = 0.55
+
+    high = make_chunk("The official closing time is 5:30 PM.")
+    high.relevance_score = 0.91
+
+    result = extract_structured_fields(fields, [low, high])
+    evidence = result["fields"][0]["evidence"]
+
+    assert evidence[0]["relevance_score"] == 0.91
+
+
+def test_conflict_in_one_field_does_not_hide_other_found_fields():
+    fields = [
+        ExtractionField(
+            name="Opening time",
+            value_type="time",
+            aliases=["opening time"],
+        ),
+        ExtractionField(
+            name="Closing time",
+            value_type="time",
+            aliases=["closing time"],
+        ),
+    ]
+
+    chunks = [
+        make_chunk("The opening time is 9:00 AM."),
+        make_chunk("The closing time is 5:30 PM."),
+        make_chunk("The closing time is 6:00 PM."),
+    ]
+
+    result = extract_structured_fields(fields, chunks)
+
+    assert result["status"] == "conflict"
+    assert result["fields"][0]["status"] == "found"
+    assert result["fields"][0]["value"] == "9:00 AM"
+    assert result["fields"][1]["status"] == "conflict"
+    assert result["fields"][1]["value"] is None
+
+
+def test_extracts_complete_opening_hours_range():
+    fields = [
+        ExtractionField(
+            name="Opening Hours",
+            value_type="time",
+            aliases=["opening hours"],
+        )
+    ]
+
+    result = extract_structured_fields(
+        fields,
+        [make_chunk(OPERATING_HOURS)],
+    )
+
+    item = result["fields"][0]
+    assert item["value"] == "9:00 AM to 5:30 PM"
+    assert item["status"] == "found"
+    assert item["evidence"]
+
+
+def test_extracts_opening_hours_with_generated_heading_alias():
+    fields = [
+        ExtractionField(
+            name="Opening Hours",
+            value_type="text",
+            aliases=["Knowledge desk operating hours"],
+        )
+    ]
+
+    result = extract_structured_fields(
+        fields,
+        [make_chunk(OPERATING_HOURS)],
+    )
+
+    item = result["fields"][0]
+    assert item["status"] == "found"
+    assert item["value"] == "9:00 AM to 5:30 PM"
+
+
+def test_extracts_explicit_time_zone_from_operating_hours():
+    fields = [
+        ExtractionField(
+            name="Time Zone",
+            value_type="text",
+            aliases=["time zone"],
+        )
+    ]
+
+    result = extract_structured_fields(
+        fields,
+        [make_chunk(OPERATING_HOURS)],
+    )
+
+    item = result["fields"][0]
+    assert item["status"] == "found"
+    assert item["value"] == "India Standard Time"
+    assert item["evidence"]
+
+
+def test_does_not_treat_document_heading_as_opening_hours():
+    fields = [
+        ExtractionField(
+            name="Opening Hours",
+            value_type="text",
+            aliases=["Knowledge desk operating hours"],
+        )
+    ]
+
+    result = extract_structured_fields(
+        fields,
+        [make_chunk("Knowledge desk operating hours")],
+    )
+
+    item = result["fields"][0]
+    assert item["status"] == "not_found"
+    assert item["value"] is None
+
+
+def test_does_not_invent_time_zone_when_not_present():
+    fields = [
+        ExtractionField(
+            name="Time Zone",
+            value_type="text",
+            aliases=["time zone"],
+        )
+    ]
+
+    result = extract_structured_fields(
+        fields,
+        [make_chunk("The desk operates from 9:00 AM to 5:30 PM.")],
+    )
+
+    item = result["fields"][0]
+    assert item["status"] == "not_found"
+    assert item["value"] is None
+
+
+def test_same_value_supported_by_two_documents_preserves_both_sources():
+    fields = [
+        ExtractionField(
+            name="Closing time",
+            value_type="time",
+            aliases=["closing time"],
+        )
+    ]
+
+    first = make_chunk("The desk closing time is 5:30 PM.")
+    first.metadata.update(
+        document_id="document-1",
+        source="operations-policy.pdf",
+        chunk_id="chunk-1",
+    )
+
+    second = make_chunk("The official desk closing time is 5:30 PM.")
+    second.metadata.update(
+        document_id="document-2",
+        source="employee-handbook.pdf",
+        chunk_id="chunk-2",
+    )
+
+    result = extract_structured_fields(fields, [first, second])
+    item = result["fields"][0]
+
+    assert result["status"] == "complete"
+    assert item["status"] == "found"
+    assert item["value"] == "5:30 PM"
+    assert len(item["candidate_values"]) == 1
+    assert item["candidate_values"][0]["evidence_count"] == 2
+    assert {evidence["document_id"] for evidence in item["evidence"]} == {
+        "document-1",
+        "document-2",
+    }
+    assert {evidence["source"] for evidence in item["evidence"]} == {
+        "operations-policy.pdf",
+        "employee-handbook.pdf",
+    }
+
+
+def test_conflicting_values_across_two_documents_preserves_both_sources():
+    fields = [
+        ExtractionField(
+            name="Closing time",
+            value_type="time",
+            aliases=["closing time"],
+        )
+    ]
+
+    first = make_chunk("The desk closing time is 5:30 PM.")
+    first.metadata.update(
+        document_id="document-1",
+        source="operations-policy.pdf",
+        chunk_id="chunk-1",
+    )
+
+    second = make_chunk("The desk closing time is 6:00 PM.")
+    second.metadata.update(
+        document_id="document-2",
+        source="employee-handbook.pdf",
+        chunk_id="chunk-2",
+    )
+
+    result = extract_structured_fields(fields, [first, second])
+    item = result["fields"][0]
+
+    assert result["status"] == "conflict"
+    assert result["conflicting_fields"] == ["Closing time"]
+    assert item["status"] == "conflict"
+    assert item["value"] is None
+    assert set(item["conflicting_values"]) == {"5:30 PM", "6:00 PM"}
+    assert len(item["candidate_values"]) == 2
+    assert {evidence["document_id"] for evidence in item["evidence"]} == {
+        "document-1",
+        "document-2",
+    }
+    assert {evidence["source"] for evidence in item["evidence"]} == {
+        "operations-policy.pdf",
+        "employee-handbook.pdf",
+    }

@@ -1,0 +1,385 @@
+"""Isolated security and integration tests for ChromaDB reranking."""
+
+import importlib
+import json
+import sys
+import types
+from unittest.mock import MagicMock
+
+import pytest
+
+
+class FakeEmbeddings:
+    def embed_query(self, text):
+        return [1.0, 0.0, 0.0]
+
+    def embed_documents(self, texts):
+        return [[1.0, 0.0, 0.0] for _ in texts]
+
+
+class FakeCollection:
+    def __init__(self, documents):
+        self.documents = documents
+
+    def count(self):
+        return len(self.documents)
+
+    def query(self, **kwargs):
+        return {
+            "documents": [[item["content"] for item in self.documents]],
+            "metadatas": [[item["metadata"] for item in self.documents]],
+            "distances": [[item["distance"] for item in self.documents]],
+        }
+
+
+class FakeClient:
+    def __init__(self, collection):
+        self.collection = collection
+
+    def get_or_create_collection(self, **kwargs):
+        return self.collection
+
+
+class FakeReranker:
+    def __init__(self, scores=None, error=None):
+        self.scores = scores or []
+        self.error = error
+        self.received_query = None
+        self.received_passages = None
+
+    def score(self, query, passages):
+        self.received_query = query
+        self.received_passages = passages
+
+        if self.error:
+            raise self.error
+
+        return self.scores
+
+
+def make_metadata(owner_id="alice", roles=()):
+    return {
+        "chunk_id": f"chunk-{owner_id}",
+        "document_id": f"document-{owner_id}",
+        "classification": "internal",
+        "owner_id": owner_id,
+        "allowed_roles": json.dumps(list(roles)),
+        "access_policy_configured": True,
+    }
+
+
+def make_document(content, owner_id="alice", distance=0.1, roles=()):
+    return {
+        "content": content,
+        "metadata": make_metadata(owner_id, roles),
+        "distance": distance,
+    }
+
+
+@pytest.fixture
+def environment(monkeypatch, tmp_path):
+    """Load the real vector store with ChromaDB imports isolated."""
+
+    chromadb = types.ModuleType("chromadb")
+    chromadb.PersistentClient = MagicMock()
+
+    chroma_config = types.ModuleType("chromadb.config")
+
+    class FakeChromaSettings:
+        def __init__(self, **kwargs):
+            self.values = kwargs
+
+    chroma_config.Settings = FakeChromaSettings
+
+    monkeypatch.setitem(sys.modules, "chromadb", chromadb)
+    monkeypatch.setitem(sys.modules, "chromadb.config", chroma_config)
+
+    module = importlib.import_module("app.retrieval.chroma_store")
+
+    from app.core.config import Settings
+    from app.security.authorization import UserPrincipal
+
+    def create_store(documents, reranker=None, **overrides):
+        values = {
+            "chroma_persist_directory": str(tmp_path / "chroma"),
+            "chroma_collection_name": "reranker_test",
+            "embedding_dimension": 3,
+            "relevance_threshold": 0.50,
+            "retrieval_top_k": 5,
+            "local_reranker_score_threshold": 0.0,
+        }
+        values.update(overrides)
+
+        settings = Settings(_env_file=None, **values)
+        collection = FakeCollection(documents)
+
+        store = module.ChromaVectorStore(
+            embedding_provider=FakeEmbeddings(),
+            settings=settings,
+            reranker=reranker,
+            client=FakeClient(collection),
+        )
+
+        return store
+
+    return {
+        "create_store": create_store,
+        "UserPrincipal": UserPrincipal,
+        "VectorStoreError": module.VectorStoreError,
+    }
+
+
+def test_unauthorized_content_never_reaches_reranker(environment):
+    reranker = FakeReranker(scores=[2.0])
+
+    store = environment["create_store"](
+        [
+            make_document("Alice authorized passage.", owner_id="alice"),
+            make_document("Mallory confidential passage.", owner_id="mallory"),
+        ],
+        reranker=reranker,
+    )
+
+    results = store.search(
+        "Find relevant information",
+        environment["UserPrincipal"](user_id="alice"),
+    )
+
+    assert reranker.received_passages == ["Alice authorized passage."]
+    assert len(results) == 1
+    assert results[0].content == "Alice authorized passage."
+    assert all("Mallory" not in item.content for item in results)
+
+
+def test_reranker_orders_authorized_results_by_score(environment):
+    reranker = FakeReranker(scores=[0.1, 4.0, 2.0])
+
+    store = environment["create_store"](
+        [
+            make_document("First passage."),
+            make_document("Second passage."),
+            make_document("Third passage."),
+        ],
+        reranker=reranker,
+    )
+
+    results = store.search(
+        "Find relevant information",
+        environment["UserPrincipal"](user_id="alice"),
+    )
+
+    assert [item.content for item in results] == [
+        "Second passage.",
+        "Third passage.",
+        "First passage.",
+    ]
+
+
+def test_threshold_is_applied_to_reranker_scores(environment):
+    reranker = FakeReranker(scores=[-0.1, -2.0])
+
+    store = environment["create_store"](
+        [
+            make_document("First passage."),
+            make_document("Second passage."),
+        ],
+        reranker=reranker,
+    )
+
+    results = store.search(
+        "Find relevant information",
+        environment["UserPrincipal"](user_id="alice"),
+    )
+
+    assert results == []
+    assert len(reranker.received_passages) == 2
+
+
+def test_top_k_is_applied_after_reranking(environment):
+    reranker = FakeReranker(scores=[1.0, 5.0, 3.0])
+
+    store = environment["create_store"](
+        [
+            make_document("First passage."),
+            make_document("Second passage."),
+            make_document("Third passage."),
+        ],
+        reranker=reranker,
+    )
+
+    results = store.search(
+        "Find relevant information",
+        environment["UserPrincipal"](user_id="alice"),
+        top_k=2,
+    )
+
+    assert [item.content for item in results] == [
+        "Second passage.",
+        "Third passage.",
+    ]
+
+
+def test_invalid_reranker_scores_fail_closed(environment):
+    reranker = FakeReranker(scores=[float("nan")])
+
+    store = environment["create_store"](
+        [make_document("Authorized passage.")],
+        reranker=reranker,
+    )
+
+    with pytest.raises(environment["VectorStoreError"], match="invalid score"):
+        store.search(
+            "Find relevant information",
+            environment["UserPrincipal"](user_id="alice"),
+        )
+
+
+def test_reranker_failure_fails_closed(environment):
+    reranker = FakeReranker(error=RuntimeError("simulated reranker failure"))
+
+    store = environment["create_store"](
+        [make_document("Authorized passage.")],
+        reranker=reranker,
+    )
+
+    with pytest.raises(
+        environment["VectorStoreError"],
+        match="Unable to complete vector search",
+    ):
+        store.search(
+            "Find relevant information",
+            environment["UserPrincipal"](user_id="alice"),
+        )
+
+
+def test_cosine_threshold_path_remains_active_without_reranker(environment):
+    store = environment["create_store"](
+        [
+            make_document("Relevant passage.", distance=0.1),
+            make_document("Weak passage.", distance=0.8),
+        ],
+        reranker=None,
+    )
+
+    results = store.search(
+        "Find relevant information",
+        environment["UserPrincipal"](user_id="alice"),
+    )
+
+    assert len(results) == 1
+    assert results[0].content == "Relevant passage."
+    assert results[0].relevance_score == pytest.approx(0.9)
+
+
+def test_candidate_threshold_accepts_relevant_negative_score(environment):
+    reranker = FakeReranker(scores=[-0.79411])
+
+    store = environment["create_store"](
+        [make_document("Relevant operating hours passage.")],
+        reranker=reranker,
+        local_reranker_score_threshold=-1.5,
+    )
+
+    results = store.search(
+        "What are the operating hours?",
+        environment["UserPrincipal"](user_id="alice"),
+    )
+
+    assert len(results) == 1
+
+
+def test_candidate_threshold_rejects_unanswerable_score(environment):
+    reranker = FakeReranker(scores=[-1.76677])
+
+    store = environment["create_store"](
+        [make_document("Unrelated passage.")],
+        reranker=reranker,
+        local_reranker_score_threshold=-1.5,
+    )
+
+    results = store.search(
+        "How many employees work here?",
+        environment["UserPrincipal"](user_id="alice"),
+    )
+
+    assert results == []
+
+
+def test_candidate_threshold_accepts_score_above_boundary(environment):
+    reranker = FakeReranker(scores=[-1.49999])
+
+    store = environment["create_store"](
+        [make_document("Relevant passage.")],
+        reranker=reranker,
+        local_reranker_score_threshold=-1.5,
+    )
+
+    results = store.search(
+        "Find relevant information",
+        environment["UserPrincipal"](user_id="alice"),
+    )
+
+    assert len(results) == 1
+
+
+def test_candidate_threshold_rejects_score_below_boundary(environment):
+    reranker = FakeReranker(scores=[-1.50001])
+
+    store = environment["create_store"](
+        [make_document("Unrelated passage.")],
+        reranker=reranker,
+        local_reranker_score_threshold=-1.5,
+    )
+
+    results = store.search(
+        "Find relevant information",
+        environment["UserPrincipal"](user_id="alice"),
+    )
+
+    assert results == []
+
+
+def test_role_authorized_passage_can_be_reranked(environment):
+    reranker = FakeReranker(scores=[1.5])
+
+    store = environment["create_store"](
+        [
+            make_document(
+                "Reader role authorized passage.",
+                owner_id="bob",
+                roles=("reader",),
+            )
+        ],
+        reranker=reranker,
+    )
+
+    results = store.search(
+        "Find relevant information",
+        environment["UserPrincipal"](
+            user_id="alice",
+            roles=("reader",),
+        ),
+    )
+
+    assert reranker.received_passages == ["Reader role authorized passage."]
+    assert len(results) == 1
+
+
+def test_unauthenticated_principal_does_not_call_reranker(environment):
+    reranker = FakeReranker(scores=[2.0])
+
+    store = environment["create_store"](
+        [make_document("Authorized passage.")],
+        reranker=reranker,
+    )
+
+    results = store.search(
+        "Find relevant information",
+        environment["UserPrincipal"](
+            user_id="alice",
+            is_authenticated=False,
+        ),
+    )
+
+    assert results == []
+    assert reranker.received_passages is None

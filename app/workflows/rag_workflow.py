@@ -1,0 +1,102 @@
+"""LangGraph workflow for secure, evidence-grounded RAG answering."""
+
+from collections.abc import Callable
+from typing import Any, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+
+from app.retrieval.chroma_store import RetrievedChunk
+
+
+class RAGWorkflowState(TypedDict, total=False):
+    """State passed between the RAG workflow nodes."""
+
+    query: str
+    principal: Any
+    top_k: int
+    chunks: list[RetrievedChunk]
+    status: str
+    answer: str
+    sources: list[dict]
+
+
+def execute_rag_workflow(
+    query: str,
+    principal: Any,
+    top_k: int,
+    retrieval_service: Any,
+    settings: Any,
+    model_factory: Callable,
+    answer_generator: Callable,
+) -> dict:
+    """Run validation, authorized retrieval, evidence routing, and answering."""
+
+    def validate_query(state: RAGWorkflowState) -> dict:
+        normalized = state["query"].strip()
+        if not normalized:
+            raise ValueError("Question must not be empty.")
+        if state.get("principal") is None:
+            raise ValueError("An authenticated principal is required.")
+        return {"query": normalized}
+
+    def retrieve_authorized_documents(state: RAGWorkflowState) -> dict:
+        chunks = retrieval_service.search(
+            state["query"],
+            state["principal"],
+            state["top_k"],
+        )
+        return {"chunks": chunks}
+
+    def route_on_evidence(state: RAGWorkflowState) -> str:
+        return "answer" if state.get("chunks") else "abstain"
+
+    def prepare_grounded_answer(state: RAGWorkflowState) -> dict:
+        model = model_factory(settings)
+        answer, sources = answer_generator(
+            state["query"],
+            state["chunks"],
+            model,
+        )
+        return {
+            "status": "answered",
+            "answer": answer,
+            "sources": sources,
+        }
+
+    def abstain_without_evidence(state: RAGWorkflowState) -> dict:
+        return {
+            "status": "insufficient_evidence",
+            "answer": (
+                "I couldn't find sufficiently relevant information "
+                "in the documents you are authorized to access."
+            ),
+            "sources": [],
+        }
+
+    graph = StateGraph(RAGWorkflowState)
+    graph.add_node("validate_query", validate_query)
+    graph.add_node("retrieve_authorized_documents", retrieve_authorized_documents)
+    graph.add_node("prepare_grounded_answer", prepare_grounded_answer)
+    graph.add_node("abstain_without_evidence", abstain_without_evidence)
+
+    graph.add_edge(START, "validate_query")
+    graph.add_edge("validate_query", "retrieve_authorized_documents")
+    graph.add_conditional_edges(
+        "retrieve_authorized_documents",
+        route_on_evidence,
+        {
+            "answer": "prepare_grounded_answer",
+            "abstain": "abstain_without_evidence",
+        },
+    )
+    graph.add_edge("prepare_grounded_answer", END)
+    graph.add_edge("abstain_without_evidence", END)
+
+    workflow = graph.compile()
+    return workflow.invoke(
+        {
+            "query": query,
+            "principal": principal,
+            "top_k": top_k,
+        }
+    )
