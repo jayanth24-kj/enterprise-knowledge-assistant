@@ -1,13 +1,18 @@
 """Tests for persistent ChromaDB storage and secure retrieval."""
 
 import logging
+from threading import Event
 
 import pytest
 
 from app.core.config import Settings
 from app.ingestion.chunker import DocumentChunk
 from app.ingestion.security import DocumentSecurityMetadata
-from app.retrieval.chroma_store import ChromaVectorStore, VectorStoreError
+from app.retrieval.chroma_store import (
+    ChromaVectorStore,
+    IngestionCancelledError,
+    VectorStoreError,
+)
 from app.security.authorization import UserPrincipal
 
 DIMENSION = 2048
@@ -538,6 +543,66 @@ def test_add_chunks_rolls_back_partial_batch_failure_and_preserves_existing_data
     assert stored["metadatas"][0]["document_id"] == "pre-existing-document"
     assert vector_store.count() == 1
 
+
+
+
+def test_cancellation_before_first_batch_writes_nothing(store):
+    cancellation_event = Event()
+    cancellation_event.set()
+
+    with pytest.raises(IngestionCancelledError):
+        store.add_chunks(
+            [make_chunk()],
+            cancellation_event=cancellation_event,
+        )
+
+    assert store.count() == 0
+
+
+def test_cancellation_after_completed_batch_rolls_back_and_preserves_existing_data(
+    tmp_path,
+):
+    cancellation_event = Event()
+    vector_store = ChromaVectorStore(
+        embedding_provider=FakeEmbeddings(),
+        settings=make_settings(tmp_path, ingestion_batch_size=1),
+    )
+
+    existing = make_chunk(
+        chunk_id="preserved-existing-chunk",
+        document_id="preserved-existing-document",
+    )
+    assert vector_store.add_chunks([existing]) == 1
+
+    def incoming_chunks():
+        yield make_chunk(
+            chunk_id="cancel-incoming-1",
+            document_id="cancel-incoming-document",
+            content="First incoming batch.",
+        )
+        cancellation_event.set()
+        yield make_chunk(
+            chunk_id="cancel-incoming-2",
+            document_id="cancel-incoming-document",
+            content="Second incoming batch.",
+        )
+
+    with pytest.raises(IngestionCancelledError):
+        vector_store.add_chunks(
+            incoming_chunks(),
+            cancellation_event=cancellation_event,
+        )
+
+    stored = vector_store.collection.get(
+        include=["documents", "metadatas"],
+    )
+
+    assert stored["ids"] == ["preserved-existing-chunk"]
+    assert stored["documents"] == [existing.content]
+    assert stored["metadatas"][0]["document_id"] == (
+        "preserved-existing-document"
+    )
+    assert vector_store.count() == 1
 
 
 def test_ingestion_emits_batch_performance_metrics(store, caplog):

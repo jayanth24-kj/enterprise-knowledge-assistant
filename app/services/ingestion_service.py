@@ -3,6 +3,7 @@
 import logging
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 from time import perf_counter
 
 from app.core.config import Settings
@@ -45,6 +46,7 @@ class DocumentIngestionService:
         file_path: str | Path,
         *,
         security_metadata: DocumentSecurityMetadata,
+        cancellation_event: Event | None = None,
     ) -> IngestionResult:
         """Ingest one supported document using an explicit access policy."""
 
@@ -93,7 +95,10 @@ class DocumentIngestionService:
                     yield chunk
 
         try:
-            stored_count = self.vector_store.add_chunks(chunk_stream())
+            stored_count = self.vector_store.add_chunks(
+                chunk_stream(),
+                cancellation_event=cancellation_event,
+            )
         except VectorStoreError as exc:
             if isinstance(exc.__cause__, DocumentLoadError):
                 raise exc.__cause__ from exc

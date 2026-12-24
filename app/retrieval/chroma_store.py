@@ -5,6 +5,7 @@ import math
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 from time import perf_counter
 from typing import Protocol
 
@@ -32,6 +33,10 @@ class EmbeddingProvider(Protocol):
 
 class VectorStoreError(RuntimeError):
     """Raised when vector storage or retrieval cannot be completed."""
+
+
+class IngestionCancelledError(VectorStoreError):
+    """Raised when an ingestion operation is cancelled."""
 
 
 @dataclass(frozen=True)
@@ -181,7 +186,12 @@ class ChromaVectorStore:
 
         return output
 
-    def add_chunks(self, chunks: Iterable[DocumentChunk]) -> int:
+    def add_chunks(
+        self,
+        chunks: Iterable[DocumentChunk],
+        *,
+        cancellation_event: Event | None = None,
+    ) -> int:
         """Persist an iterable in bounded batches with ingestion rollback."""
 
         if chunks is None:
@@ -286,18 +296,40 @@ class ChromaVectorStore:
                 )
                 metrics["chroma_write_seconds"] += perf_counter() - write_started
 
+            logging.getLogger(__name__).info(
+                "ChromaDB ingestion batch completed",
+                extra={
+                    "event": "chroma_ingestion_batch_completed",
+                    "batch_number": metrics["batch_count"],
+                    "batch_chunks": len(items),
+                    "chunks_processed": processed_count + len(items),
+                },
+            )
+
             return len(ids)
 
         try:
             for chunk in chunks:
+                if cancellation_event is not None and cancellation_event.is_set():
+                    raise IngestionCancelledError("Document ingestion was cancelled.")
+
                 batch.append(chunk)
 
                 if len(batch) >= batch_size:
+                    if cancellation_event is not None and cancellation_event.is_set():
+                        raise IngestionCancelledError("Document ingestion was cancelled.")
+
                     processed_count += persist_batch(batch)
                     batch = []
 
+            if cancellation_event is not None and cancellation_event.is_set():
+                raise IngestionCancelledError("Document ingestion was cancelled.")
+
             if batch:
                 processed_count += persist_batch(batch)
+
+            if cancellation_event is not None and cancellation_event.is_set():
+                raise IngestionCancelledError("Document ingestion was cancelled.")
 
             if processed_count == 0:
                 return 0

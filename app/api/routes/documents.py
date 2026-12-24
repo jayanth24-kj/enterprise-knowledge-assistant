@@ -1,8 +1,10 @@
 """Secure document ingestion API."""
 
+import asyncio
 import logging
 import tempfile
 from pathlib import Path
+from threading import Event
 from typing import Annotated
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
@@ -198,11 +200,31 @@ async def upload_document(
                     detail="Uploaded document is empty.",
                 )
 
-            result = await run_in_threadpool(
-                ingestion_service.ingest_file,
-                temporary_path,
-                security_metadata=security_metadata,
+            cancellation_event = Event()
+
+            worker_task = asyncio.create_task(
+                run_in_threadpool(
+                    ingestion_service.ingest_file,
+                    temporary_path,
+                    security_metadata=security_metadata,
+                    cancellation_event=cancellation_event,
+                )
             )
+
+            async def monitor_disconnect():
+                while not worker_task.done():
+                    if await request.is_disconnected():
+                        cancellation_event.set()
+                        return
+                    await asyncio.sleep(0.25)
+
+            monitor_task = asyncio.create_task(monitor_disconnect())
+
+            try:
+                result = await worker_task
+            finally:
+                monitor_task.cancel()
+                await asyncio.gather(monitor_task, return_exceptions=True)
 
         return IngestionResponse(
             status="ingested",
