@@ -98,7 +98,6 @@ def test_ingests_text_document_and_persists_chunks(
     assert result.file_type == "txt"
     assert result.pages_processed == 0
     assert result.chunks_created > 0
-    assert len(result.chunk_ids) == result.chunks_created
     assert store.count() == result.chunks_created
 
 
@@ -233,8 +232,15 @@ def test_ingestion_result_contains_deterministic_chunk_ids(
     )
 
     assert first.document_id == second.document_id
-    assert first.chunk_ids == second.chunk_ids
     assert first.chunks_created == second.chunks_created
+
+    stored = service.vector_store.collection.get(
+        where={"document_id": first.document_id},
+        include=["metadatas"],
+    )
+    assert stored["ids"]
+    assert len(stored["ids"]) == first.chunks_created
+    assert len(set(stored["ids"])) == first.chunks_created
 
 
 def test_large_multipage_pdf_ingestion_uses_bounded_batches(
@@ -287,9 +293,14 @@ def test_large_multipage_pdf_ingestion_uses_bounded_batches(
 
     assert result.pages_processed == page_count
     assert result.chunks_created > page_count
-    assert len(result.chunk_ids) == result.chunks_created
     assert store.count() == result.chunks_created
-    assert len(set(result.chunk_ids)) == result.chunks_created
+
+    stored = store.collection.get(
+        where={"document_id": result.document_id},
+        include=["metadatas"],
+    )
+    assert len(stored["ids"]) == result.chunks_created
+    assert len(set(stored["ids"])) == result.chunks_created
 
     assert FakeEmbeddings.observed_batch_sizes
     assert max(FakeEmbeddings.observed_batch_sizes) <= 16
@@ -365,7 +376,6 @@ def test_ingests_real_120_page_pdf(
     assert result.file_type == "pdf"
     assert result.pages_processed == page_count
     assert result.chunks_created == page_count
-    assert len(result.chunk_ids) == page_count
     assert store.count() == page_count
     assert FakeEmbeddings.observed_batch_sizes
     assert max(FakeEmbeddings.observed_batch_sizes) <= 16

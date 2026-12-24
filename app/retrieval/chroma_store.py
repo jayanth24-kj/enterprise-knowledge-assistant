@@ -5,6 +5,7 @@ import math
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from time import perf_counter
 from typing import Protocol
 
 import chromadb
@@ -194,8 +195,17 @@ class ChromaVectorStore:
         seen_ids = set()
         processed_count = 0
         batch = []
+        metrics = {
+            "batch_count": 0,
+            "existing_lookup_seconds": 0.0,
+            "embedding_seconds": 0.0,
+            "vector_validation_seconds": 0.0,
+            "chroma_write_seconds": 0.0,
+        }
+        ingestion_started = perf_counter()
 
         def persist_batch(items: list[DocumentChunk]) -> int:
+            metrics["batch_count"] += 1
             ids = []
             documents = []
             metadatas = []
@@ -218,10 +228,12 @@ class ChromaVectorStore:
                 documents.append(chunk.content)
                 metadatas.append(metadata)
 
+            lookup_started = perf_counter()
             existing = self.collection.get(
                 ids=ids,
                 include=["documents", "metadatas"],
             )
+            metrics["existing_lookup_seconds"] += perf_counter() - lookup_started
 
             existing_records = {
                 chunk_id: (content, metadata)
@@ -251,18 +263,28 @@ class ChromaVectorStore:
                 new_metadatas.append(metadata)
 
             if new_ids:
+                embedding_started = perf_counter()
                 raw_vectors = self.embedding_provider.embed_documents(new_documents)
+                metrics["embedding_seconds"] += perf_counter() - embedding_started
+
+                validation_started = perf_counter()
                 vectors = self._validate_vectors(raw_vectors, len(new_documents))
+                metrics["vector_validation_seconds"] += (
+                    perf_counter() - validation_started
+                )
 
                 # Track IDs before writing because Chroma may partially
                 # persist a batch and then raise.
                 inserted_ids.extend(new_ids)
+
+                write_started = perf_counter()
                 self.collection.add(
                     ids=new_ids,
                     embeddings=vectors,
                     documents=new_documents,
                     metadatas=new_metadatas,
                 )
+                metrics["chroma_write_seconds"] += perf_counter() - write_started
 
             return len(ids)
 
@@ -279,6 +301,29 @@ class ChromaVectorStore:
 
             if processed_count == 0:
                 return 0
+
+            logger = logging.getLogger(__name__)
+            logger.info(
+                "ChromaDB ingestion performance",
+                extra={
+                    "event": "chroma_ingestion_performance",
+                    "batch_count": metrics["batch_count"],
+                    "chunks_processed": processed_count,
+                    "existing_lookup_seconds": round(
+                        metrics["existing_lookup_seconds"], 4
+                    ),
+                    "embedding_seconds": round(metrics["embedding_seconds"], 4),
+                    "vector_validation_seconds": round(
+                        metrics["vector_validation_seconds"], 4
+                    ),
+                    "chroma_write_seconds": round(
+                        metrics["chroma_write_seconds"], 4
+                    ),
+                    "total_seconds": round(
+                        perf_counter() - ingestion_started, 4
+                    ),
+                },
+            )
 
             return processed_count
 

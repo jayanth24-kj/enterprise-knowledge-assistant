@@ -1,13 +1,17 @@
 """Document ingestion orchestration service."""
 
+import logging
 from dataclasses import dataclass
 from pathlib import Path
+from time import perf_counter
 
 from app.core.config import Settings
 from app.ingestion.chunker import iter_document_chunks
 from app.ingestion.loader import DocumentLoadError, iter_loaded_documents
 from app.ingestion.security import DocumentSecurityMetadata
 from app.retrieval.chroma_store import ChromaVectorStore, VectorStoreError
+
+logger = logging.getLogger(__name__)
 
 
 class IngestionError(RuntimeError):
@@ -23,7 +27,6 @@ class IngestionResult:
     file_type: str
     pages_processed: int
     chunks_created: int
-    chunk_ids: tuple[str, ...]
 
 
 class DocumentIngestionService:
@@ -45,6 +48,8 @@ class DocumentIngestionService:
     ) -> IngestionResult:
         """Ingest one supported document using an explicit access policy."""
 
+        started_at = perf_counter()
+
         if not isinstance(security_metadata, DocumentSecurityMetadata):
             raise ValueError("Explicit DocumentSecurityMetadata is required for ingestion.")
 
@@ -54,20 +59,23 @@ class DocumentIngestionService:
             security_metadata=security_metadata,
         )
 
-        expected_chunk_ids = []
-        seen_document_ids = set()
+        expected_chunk_count = 0
+        document_id = None
         page_numbers = set()
         first_metadata = {}
 
         def chunk_stream():
+            nonlocal document_id, expected_chunk_count
+
             for document in loaded_documents:
                 metadata = document.metadata
-                document_id = metadata.get("document_id")
-                if not isinstance(document_id, str) or not document_id:
+                loaded_document_id = metadata.get("document_id")
+                if not isinstance(loaded_document_id, str) or not loaded_document_id:
                     raise IngestionError("Loaded document record has an invalid document ID.")
 
-                seen_document_ids.add(document_id)
-                if len(seen_document_ids) > 1:
+                if document_id is None:
+                    document_id = loaded_document_id
+                elif document_id != loaded_document_id:
                     raise IngestionError("Loaded document records have inconsistent document IDs.")
 
                 if not first_metadata:
@@ -81,7 +89,7 @@ class DocumentIngestionService:
                     [document],
                     settings=self.settings,
                 ):
-                    expected_chunk_ids.append(str(chunk.metadata["chunk_id"]))
+                    expected_chunk_count += 1
                     yield chunk
 
         try:
@@ -91,24 +99,35 @@ class DocumentIngestionService:
                 raise exc.__cause__ from exc
             raise
 
-        if not seen_document_ids:
+        if document_id is None:
             raise IngestionError("Document loader returned no content.")
 
-        if not expected_chunk_ids:
+        if expected_chunk_count == 0:
             raise IngestionError("Document chunking produced no chunks.")
 
-        if stored_count != len(expected_chunk_ids):
+        if stored_count != expected_chunk_count:
             raise IngestionError("Vector store did not confirm persistence of every chunk.")
 
-        document_id = next(iter(seen_document_ids))
+        file_type = str(first_metadata["file_type"])
+        pages_processed = len(page_numbers)
+
+        logger.info(
+            "Document ingestion completed",
+            extra={
+                "event": "document_ingestion_completed",
+                "file_type": file_type,
+                "pages_processed": pages_processed,
+                "chunks_created": stored_count,
+                "duration_seconds": round(perf_counter() - started_at, 4),
+            },
+        )
 
         return IngestionResult(
             document_id=document_id,
             source=str(first_metadata["source"]),
-            file_type=str(first_metadata["file_type"]),
-            pages_processed=len(page_numbers),
+            file_type=file_type,
+            pages_processed=pages_processed,
             chunks_created=stored_count,
-            chunk_ids=tuple(expected_chunk_ids),
         )
 
     def list_documents(self, principal) -> list[dict]:

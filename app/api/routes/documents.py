@@ -36,7 +36,6 @@ class IngestionResponse(BaseModel):
     file_type: str
     pages_processed: int
     chunks_created: int
-    chunk_ids: list[str]
     request_id: str
 
 
@@ -212,7 +211,6 @@ async def upload_document(
             file_type=result.file_type,
             pages_processed=result.pages_processed,
             chunks_created=result.chunks_created,
-            chunk_ids=list(result.chunk_ids),
             request_id=request_id,
         )
 

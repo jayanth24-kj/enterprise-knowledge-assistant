@@ -1,5 +1,7 @@
 """Tests for persistent ChromaDB storage and secure retrieval."""
 
+import logging
+
 import pytest
 
 from app.core.config import Settings
@@ -535,3 +537,34 @@ def test_add_chunks_rolls_back_partial_batch_failure_and_preserves_existing_data
     assert stored["documents"] == [existing.content]
     assert stored["metadatas"][0]["document_id"] == "pre-existing-document"
     assert vector_store.count() == 1
+
+
+
+def test_ingestion_emits_batch_performance_metrics(store, caplog):
+    chunks = [
+        make_chunk(
+            chunk_id=f"metrics-chunk-{index}",
+            document_id="metrics-document",
+            content=f"Metrics test chunk {index}.",
+        )
+        for index in range(3)
+    ]
+
+    with caplog.at_level(logging.INFO, logger="app.retrieval.chroma_store"):
+        result = store.add_chunks(chunks)
+
+    assert result == 3
+
+    record = next(
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "chroma_ingestion_performance"
+    )
+
+    assert record.batch_count == 1
+    assert record.chunks_processed == 3
+    assert record.embedding_seconds >= 0
+    assert record.vector_validation_seconds >= 0
+    assert record.chroma_write_seconds >= 0
+    assert record.existing_lookup_seconds >= 0
+    assert record.total_seconds >= 0

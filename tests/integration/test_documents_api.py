@@ -146,7 +146,7 @@ def test_successful_text_upload_returns_structured_result(
     assert data["document_id"]
     assert data["file_type"] == "txt"
     assert data["chunks_created"] > 0
-    assert len(data["chunk_ids"]) == data["chunks_created"]
+    assert "chunk_ids" not in data
     assert data["request_id"]
 
 
