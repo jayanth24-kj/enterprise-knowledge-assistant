@@ -1,4 +1,4 @@
-"""LangGraph workflow for secure, evidence-grounded RAG answering."""
+﻿"""LangGraph workflow for secure, evidence-grounded RAG answering."""
 
 from collections.abc import Callable
 from typing import Any, TypedDict
@@ -29,14 +29,17 @@ def execute_rag_workflow(
     model_factory: Callable,
     answer_generator: Callable,
 ) -> dict:
-    """Run validation, authorized retrieval, evidence routing, and answering."""
+    """Run an isolated, authorization-aware RAG workflow."""
 
     def validate_query(state: RAGWorkflowState) -> dict:
         normalized = state["query"].strip()
+
         if not normalized:
             raise ValueError("Question must not be empty.")
+
         if state.get("principal") is None:
             raise ValueError("An authenticated principal is required.")
+
         return {"query": normalized}
 
     def retrieve_authorized_documents(state: RAGWorkflowState) -> dict:
@@ -57,6 +60,7 @@ def execute_rag_workflow(
             state["chunks"],
             model,
         )
+
         return {
             "status": "answered",
             "answer": answer,
@@ -74,6 +78,7 @@ def execute_rag_workflow(
         }
 
     graph = StateGraph(RAGWorkflowState)
+
     graph.add_node("validate_query", validate_query)
     graph.add_node("retrieve_authorized_documents", retrieve_authorized_documents)
     graph.add_node("prepare_grounded_answer", prepare_grounded_answer)
@@ -81,6 +86,7 @@ def execute_rag_workflow(
 
     graph.add_edge(START, "validate_query")
     graph.add_edge("validate_query", "retrieve_authorized_documents")
+
     graph.add_conditional_edges(
         "retrieve_authorized_documents",
         route_on_evidence,
@@ -89,10 +95,12 @@ def execute_rag_workflow(
             "abstain": "abstain_without_evidence",
         },
     )
+
     graph.add_edge("prepare_grounded_answer", END)
     graph.add_edge("abstain_without_evidence", END)
 
     workflow = graph.compile()
+
     return workflow.invoke(
         {
             "query": query,

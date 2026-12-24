@@ -182,3 +182,61 @@ def test_workflow_propagates_retrieval_failure(principal):
 
     model_factory.assert_not_called()
     answer_generator.assert_not_called()
+
+def test_consecutive_workflows_keep_user_state_isolated(chunk):
+    first_principal = UserPrincipal(
+        user_id="user-one",
+        roles=("knowledge-reader",),
+    )
+    second_principal = UserPrincipal(
+        user_id="user-two",
+        roles=("knowledge-reader",),
+    )
+
+    first_retrieval = Mock()
+    first_retrieval.search.return_value = [chunk]
+
+    second_retrieval = Mock()
+    second_retrieval.search.return_value = []
+
+    first_generator = Mock(
+        return_value=("First user's answer. [S1]", [{"source_id": "S1"}])
+    )
+    second_generator = Mock()
+
+    first_result = execute_rag_workflow(
+        "Question one",
+        first_principal,
+        5,
+        first_retrieval,
+        object(),
+        Mock(return_value=object()),
+        first_generator,
+    )
+
+    second_result = execute_rag_workflow(
+        "Question two",
+        second_principal,
+        5,
+        second_retrieval,
+        object(),
+        Mock(return_value=object()),
+        second_generator,
+    )
+
+    assert first_result["status"] == "answered"
+    assert first_result["answer"] == "First user's answer. [S1]"
+    assert second_result["status"] == "insufficient_evidence"
+    assert second_result["sources"] == []
+
+    first_retrieval.search.assert_called_once_with(
+        "Question one",
+        first_principal,
+        5,
+    )
+    second_retrieval.search.assert_called_once_with(
+        "Question two",
+        second_principal,
+        5,
+    )
+    second_generator.assert_not_called()
