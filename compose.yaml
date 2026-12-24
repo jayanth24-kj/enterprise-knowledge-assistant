@@ -1,0 +1,25 @@
+﻿services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: enterprise-knowledge-assistant-api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      API_HOST: 0.0.0.0
+      API_PORT: 8000
+      APP_ENV: production
+      CHROMA_PERSIST_DIRECTORY: /app/data/chroma
+      HF_HOME: /home/app/.cache/huggingface
+    ports:
+      - "8000:8000"
+    volumes:
+      - chroma_data:/app/data/chroma
+      - huggingface_cache:/home/app/.cache/huggingface
+    init: true
+
+volumes:
+  chroma_data:
+  huggingface_cache:
