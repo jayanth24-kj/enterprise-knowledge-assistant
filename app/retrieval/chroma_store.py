@@ -1,4 +1,4 @@
-﻿"""Persistent ChromaDB vector storage with authorization-aware retrieval."""
+"""Persistent ChromaDB vector storage with authorization-aware retrieval."""
 
 import logging
 import math
@@ -501,10 +501,9 @@ class ChromaVectorStore:
                 if best_authorized_score is None or score > best_authorized_score:
                     best_authorized_score = score
 
-                if self.reranker is None:
-                    if score < self.settings.relevance_threshold:
-                        below_threshold_count += 1
-                        continue
+                if score < self.settings.relevance_threshold:
+                    below_threshold_count += 1
+                    continue
 
                 authorized.append(
                     RetrievedChunk(

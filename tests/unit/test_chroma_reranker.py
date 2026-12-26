@@ -383,3 +383,20 @@ def test_unauthenticated_principal_does_not_call_reranker(environment):
 
     assert results == []
     assert reranker.received_passages is None
+
+def test_embedding_threshold_also_applies_when_reranker_enabled(environment):
+    reranker = FakeReranker(scores=[2.0])
+
+    store = environment["create_store"](
+        [make_document("Weak similarity passage.", distance=0.8)],
+        reranker=reranker,
+        relevance_threshold=0.50,
+        local_reranker_score_threshold=0.0,
+    )
+
+    results = store.search(
+        "Find relevant information",
+        environment["UserPrincipal"](user_id="alice"),
+    )
+
+    assert results == []
