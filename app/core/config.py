@@ -85,6 +85,9 @@ class Settings(BaseSettings):
     pdf_max_extracted_chars: int = Field(default=5000000, ge=1000, le=20000000)
 
     # Optional local ONNX cross-encoder reranking
+    local_reranker_min_relevance_score: float = Field(
+        default=0.30, ge=0.0, le=1.0
+    )
     local_reranker_enabled: bool = False
     local_reranker_model_repo: str = "cross-encoder/ms-marco-MiniLM-L6-v2"
     local_reranker_max_length: int = Field(default=256, ge=32, le=512)

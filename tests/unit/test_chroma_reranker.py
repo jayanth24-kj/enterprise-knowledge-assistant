@@ -400,3 +400,24 @@ def test_embedding_threshold_also_applies_when_reranker_enabled(environment):
     )
 
     assert results == []
+
+def test_borderline_candidate_reaches_reranker(environment):
+    reranker = FakeReranker(scores=[1.0])
+
+    store = environment["create_store"](
+        [make_document("Atlas retains supplier assessments for 7 years.", distance=0.65)],
+        reranker=reranker,
+        relevance_threshold=0.40,
+        local_reranker_min_relevance_score=0.30,
+        local_reranker_score_threshold=0.0,
+    )
+
+    results = store.search(
+        "What is the Atlas archive retention period?",
+        environment["UserPrincipal"](user_id="alice"),
+    )
+
+    assert reranker.received_passages == [
+        "Atlas retains supplier assessments for 7 years."
+    ]
+    assert len(results) == 1

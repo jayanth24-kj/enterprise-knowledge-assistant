@@ -467,6 +467,12 @@ class ChromaVectorStore:
             best_authorized_score = None
 
             authorized = []
+            candidate_relevance_threshold = (
+                self.settings.local_reranker_min_relevance_score
+                if self.reranker is not None
+                else self.settings.relevance_threshold
+            )
+
 
             for content, metadata, distance in zip(
                 documents,
@@ -501,7 +507,7 @@ class ChromaVectorStore:
                 if best_authorized_score is None or score > best_authorized_score:
                     best_authorized_score = score
 
-                if score < self.settings.relevance_threshold:
+                if score < candidate_relevance_threshold:
                     below_threshold_count += 1
                     continue
 
@@ -523,6 +529,7 @@ class ChromaVectorStore:
                 if not isinstance(reranker_scores, list) or len(reranker_scores) != len(authorized):
                     raise VectorStoreError("Reranker returned an invalid score count.")
 
+                raw_scores = []
                 ranked = []
                 for chunk, reranker_score in zip(authorized, reranker_scores, strict=True):
                     if (
@@ -532,6 +539,7 @@ class ChromaVectorStore:
                     ):
                         raise VectorStoreError("Reranker returned an invalid score.")
 
+                    raw_scores.append(float(reranker_score))
                     if reranker_score >= self.settings.local_reranker_score_threshold:
                         ranked.append((float(reranker_score), chunk))
 
@@ -541,9 +549,13 @@ class ChromaVectorStore:
 
                 logging.getLogger(__name__).info(
                     "RAG reranker diagnostics: authorized=%d accepted=%d "
-                    "best_score=%s threshold=%.4f",
+                    "raw_min=%.4f raw_max=%.4f raw_negative=%d "
+                    "accepted_best=%s threshold=%.4f",
                     authorized_count,
                     len(authorized),
+                    min(raw_scores),
+                    max(raw_scores),
+                    sum(score < 0 for score in raw_scores),
                     f"{ranked[0][0]:.4f}" if ranked else "none",
                     self.settings.local_reranker_score_threshold,
                 )
@@ -562,7 +574,7 @@ class ChromaVectorStore:
                 below_threshold_count,
                 len(authorized),
                 (f"{best_authorized_score:.4f}" if best_authorized_score is not None else "none"),
-                self.settings.relevance_threshold,
+                candidate_relevance_threshold,
             )
 
             return authorized[:limit]
