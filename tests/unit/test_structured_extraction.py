@@ -535,3 +535,110 @@ def test_does_not_confuse_processing_duration_with_working_days():
 
     assert result["fields"][0]["status"] == "not_found"
     assert result["fields"][0]["value"] is None
+
+def test_extracts_complete_budget_amount_with_scale():
+    field = ExtractionField(
+        name="Budget amount",
+        value_type="number",
+        aliases=["budget amount", "budget"],
+    )
+    result = extract_structured_fields(
+        [field],
+        [make_chunk("Project Orion budget is 5 million dollars.")],
+    )
+    assert result["fields"][0]["value"] == "5 million"
+    assert result["fields"][0]["status"] == "found"
+
+
+def test_extracts_currency_suffix():
+    field = ExtractionField(
+        name="Currency",
+        value_type="currency",
+        aliases=["currency", "budget"],
+    )
+    result = extract_structured_fields(
+        [field],
+        [make_chunk("Project Orion budget is 5 million dollars.")],
+    )
+    assert result["fields"][0]["value"] == "dollars"
+    assert result["fields"][0]["status"] == "found"
+
+
+def test_extracts_inline_document_classification():
+    field = ExtractionField(
+        name="Document classification",
+        value_type="text",
+        aliases=["classification"],
+    )
+    result = extract_structured_fields(
+        [field],
+        [make_chunk("Classification: Confidential")],
+    )
+    assert result["fields"][0]["value"] == "Confidential"
+    assert result["fields"][0]["status"] == "found"
+
+
+def test_extracts_document_purpose_across_wrapped_lines():
+    field = ExtractionField(
+        name="Document purpose",
+        value_type="text",
+        aliases=["document purpose"],
+    )
+    result = extract_structured_fields(
+        [field],
+        [
+            make_chunk(
+                "Document purpose: This fictional document is created solely "
+                "to test document-level authorization and\nretrieval."
+            )
+        ],
+    )
+    assert result["fields"][0]["value"] == (
+        "This fictional document is created solely to test "
+        "document-level authorization and retrieval"
+    )
+    assert result["fields"][0]["status"] == "found"
+
+def test_classification_evidence_contains_only_classification_label_and_value():
+    field = ExtractionField(
+        name="Document Classification",
+        value_type="text",
+        aliases=["Document classification", "classification"],
+    )
+    content = (
+        "Confidential Access Test Classification: Confidential "
+        "Document purpose: This fictional document is created solely "
+        "to test document-level authorization and retrieval."
+    )
+
+    result = extract_structured_fields([field], [make_chunk(content)])
+    item = result["fields"][0]
+
+    assert item["value"] == "Confidential"
+    assert item["status"] == "found"
+    assert item["evidence"][0]["text"] == "Classification: Confidential"
+    assert "Document purpose" not in item["evidence"][0]["text"]
+
+
+def test_purpose_evidence_contains_only_purpose_label_and_value():
+    field = ExtractionField(
+        name="Document Purpose",
+        value_type="text",
+        aliases=["Document purpose", "purpose"],
+    )
+    content = (
+        "Confidential Access Test Classification: Confidential "
+        "Document purpose: This fictional document is created solely "
+        "to test document-level authorization and retrieval."
+    )
+
+    result = extract_structured_fields([field], [make_chunk(content)])
+    item = result["fields"][0]
+
+    assert item["value"] == (
+        "This fictional document is created solely "
+        "to test document-level authorization and retrieval"
+    )
+    assert item["status"] == "found"
+    assert item["evidence"][0]["text"].startswith("Document purpose:")
+    assert "Classification:" not in item["evidence"][0]["text"]

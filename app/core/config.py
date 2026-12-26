@@ -1,4 +1,4 @@
-from functools import lru_cache
+﻿from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
@@ -79,7 +79,7 @@ class Settings(BaseSettings):
 
     # Retrieval quality
     retrieval_top_k: int = Field(default=5, ge=1, le=20)
-    relevance_threshold: float = Field(default=0.50, ge=0.0, le=1.0)
+    relevance_threshold: float = Field(default=0.40, ge=0.0, le=1.0)
     pdf_max_pages: int = Field(default=500, ge=1, le=5000)
     pdf_max_page_chars: int = Field(default=250000, ge=1000, le=2000000)
     pdf_max_extracted_chars: int = Field(default=5000000, ge=1000, le=20000000)

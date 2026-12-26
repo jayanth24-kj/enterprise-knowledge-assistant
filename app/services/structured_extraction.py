@@ -1,4 +1,4 @@
-"""Deterministic structured extraction with evidence quality checks."""
+﻿"""Deterministic structured extraction with evidence quality checks."""
 
 import re
 
@@ -17,9 +17,13 @@ _PATTERNS = {
         r"|(?:0?[1-9]|1[0-2])(?::[0-5]\d)?\s*(?:AM|PM))\b",
         re.IGNORECASE,
     ),
-    "number": re.compile(r"\b\d+(?:,\d{3})*(?:\.\d+)?\b"),
+    "number": re.compile(
+        r"\b\d+(?:,\d{3})*(?:\.\d+)?(?:\s+(?:thousand|million|billion|trillion))?\b",
+        re.IGNORECASE,
+    ),
     "currency": re.compile(
-        r"(?:\u20b9|INR\b|USD\b|\$)\s?\d+(?:,\d{3})*(?:\.\d{1,2})?",
+        r"(?:\u20b9|INR\b|USD\b|\$|EUR\b|GBP\b)\s?\d+(?:,\d{3})*(?:\.\d{1,2})?"
+        r"|\b(?:dollars?|rupees?|euros?|pounds?)\b",
         re.IGNORECASE,
     ),
     "email": re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE),
@@ -60,9 +64,11 @@ _FORMATS = re.compile(
 
 
 def _sentences(content: str) -> list[str]:
+    # PDF extraction can wrap one logical sentence across physical lines.
+    normalized = re.sub(r"\s*\n\s*", " ", content)
     return [
         item.strip()
-        for item in re.split(r"(?<=[.!?])\s+|\n+", content)
+        for item in re.split(r"(?<=[.!?])\s+", normalized)
         if item.strip()
     ]
 
@@ -73,6 +79,13 @@ def _field_context(field: ExtractionField) -> str:
 
 def _field_kind(field: ExtractionField) -> str | None:
     context = _field_context(field)
+
+    # Interpret monetary amount and currency-unit fields independently
+    # of the value_type selected by the schema-generation model.
+    if re.search(r"\b(currency unit|currency|denomination|denominated in)\b", context):
+        return "currency_unit"
+    if re.search(r"\b(budget amount|total budget|amount)\b", context):
+        return "amount"
 
     if re.search(r"\b(working days|work days|available days|operating days|weekdays)\b", context):
         return "days"
@@ -92,6 +105,8 @@ def _field_kind(field: ExtractionField) -> str | None:
         return "formats"
     if re.search(r"\b(classification level|document classification|classification)\b", context):
         return "classification"
+    if re.search(r"\b(document purpose|purpose of (?:the )?document)\b", context):
+        return "purpose"
     if re.search(
         r"\b(desk name|name of (?:the )?(?:knowledge operations )?desk|service desk name)\b",
         context,
@@ -131,6 +146,14 @@ def _semantic_value(field: ExtractionField, sentence: str) -> str | None:
 
     return None
 
+
+def _extract_project_name(sentence: str) -> str | None:
+    """Extract an explicitly stated project name."""
+    match = re.search(
+        r"\bProject\s+[A-Z][A-Za-z0-9&'-]*(?:\s+[A-Z][A-Za-z0-9&'-]*){0,3}\b",
+        sentence,
+    )
+    return match.group(0).strip() if match else None
 
 def _extract_value(value_type: str, sentence: str, matched_alias: str | None = None) -> str | None:
     if value_type == "text":
@@ -254,8 +277,17 @@ def _extract_field_candidates(field: ExtractionField, chunks: list) -> tuple[lis
             candidates[key]["evidence"].append(evidence)
 
         for sentence in _sentences(content):
+            if (
+                re.search(r"\bproject\s+name\b", _field_context(field))
+                and re.search(
+                    r"\bfictional\b.*\bmust not be treated\b",
+                    sentence,
+                    re.IGNORECASE,
+                )
+            ):
+                continue
             if re.match(
-                r"^\s*(?:testing note|retrieval question)\s*:",
+                r"^\s*(?:testing note|retrieval(?:\s+test)?\s+question)\s*:",
                 sentence,
                 re.IGNORECASE,
             ):
@@ -271,6 +303,8 @@ def _extract_field_candidates(field: ExtractionField, chunks: list) -> tuple[lis
             )
 
             value = None
+            evidence_text = sentence
+
             if kind in {"hours", "timezone", "days"}:
                 value = _semantic_value(field, sentence)
             elif kind == "desk_name":
@@ -291,6 +325,38 @@ def _extract_field_candidates(field: ExtractionField, chunks: list) -> tuple[lis
                     value = _extract_value(
                         field.value_type, sentence, matched_alias
                     )
+            elif kind == "amount" and matched_alias:
+                value = _extract_value("number", sentence, matched_alias)
+            elif kind == "currency_unit":
+                currency_match = re.search(
+                    r"\b(dollars?|rupees?|euros?|pounds?)\b",
+                    sentence,
+                    re.IGNORECASE,
+                )
+                if currency_match and _PATTERNS["number"].search(sentence):
+                    value = currency_match.group(0)
+                    matched_alias = matched_alias or "currency unit"
+            elif kind == "classification" and matched_alias:
+                match = re.search(
+                    r"\b(?:document\s+)?classification\s*[:\-]\s*"
+                    r"(Public|Internal|Confidential|Restricted)\b",
+                    sentence,
+                    re.IGNORECASE,
+                )
+                value = match.group(1).capitalize() if match else None
+                evidence_text = match.group(0) if match else sentence
+            elif kind == "purpose" and matched_alias:
+                match = re.search(
+                    r"\b(?:document\s+)?purpose\s*[:\-]\s*(.+)",
+                    sentence,
+                    re.IGNORECASE,
+                )
+                value = match.group(1).strip().rstrip(" .;") if match else None
+                evidence_text = (
+                    match.group(0).strip().rstrip(" .;") if match else sentence
+                )
+            elif re.search(r"\bproject\s+name\b", _field_context(field)):
+                value = _extract_project_name(sentence)
             elif matched_alias:
                 # A label by itself is not a value. Structured fields are
                 # extracted from their adjacent value line above.
@@ -301,7 +367,7 @@ def _extract_field_candidates(field: ExtractionField, chunks: list) -> tuple[lis
                 continue
 
             evidence = {
-                "text": sentence,
+                "text": evidence_text,
                 "document_id": str(metadata.get("document_id", "")),
                 "source": metadata.get("source"),
                 "file_type": metadata.get("file_type"),

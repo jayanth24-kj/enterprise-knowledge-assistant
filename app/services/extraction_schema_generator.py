@@ -30,6 +30,11 @@ Rules:
 - Use only these value_type values: text, date, time, number, currency, email, phone.
 - Use concise, meaningful field names.
 - Include useful document wording as aliases, with no more than 10 aliases per field.
+- Distinguish a numeric amount from its currency unit:
+  - Budget amount, total amount, or monetary quantity with scale must use value_type "number".
+  - Currency name or unit alone (dollars, rupees, euros, pounds) must use value_type "text".
+  - Do not classify a numeric amount as "currency" merely because its source
+  includes a currency word.
 - Do not invent document values or claim that information exists.
 - Do not include Markdown fences or explanatory prose.
 """

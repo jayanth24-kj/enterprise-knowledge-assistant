@@ -1,4 +1,4 @@
-"""Persistent ChromaDB vector storage with authorization-aware retrieval."""
+﻿"""Persistent ChromaDB vector storage with authorization-aware retrieval."""
 
 import logging
 import math
@@ -441,7 +441,7 @@ class ChromaVectorStore:
             )
 
             # Bound memory and query work independently of collection size.
-            candidate_limit = min(total, max(50, min(200, limit * 10)))
+            candidate_limit = min(total, max(200, limit * 10))
 
             result = self.collection.query(
                 query_embeddings=[query_vector],
