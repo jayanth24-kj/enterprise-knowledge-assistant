@@ -107,6 +107,35 @@ def test_workflow_generates_grounded_answer(principal, chunk):
     )
 
 
+def test_workflow_abstains_when_model_returns_explicit_marker(principal, chunk):
+    answer_generator = Mock(return_value=("  [[INSUFFICIENT_EVIDENCE]]  ", [{"source_id": "S1"}]))
+
+    result, _, _, _ = run_workflow(
+        "What is the cafeteria allowance?",
+        principal,
+        [chunk],
+        answer_generator=answer_generator,
+    )
+
+    assert result["status"] == "insufficient_evidence"
+    assert result["sources"] == []
+    assert "couldn't find sufficiently relevant information" in result["answer"]
+
+
+def test_workflow_does_not_misclassify_normal_answer(principal, chunk):
+    answer = "The document says there is insufficient information about holidays. [S1]"
+    result, _, _, _ = run_workflow(
+        "What does the document say about holidays?",
+        principal,
+        [chunk],
+        answer_generator=Mock(return_value=(answer, [{"source_id": "S1"}])),
+    )
+
+    assert result["status"] == "answered"
+    assert result["answer"] == answer
+    assert result["sources"] == [{"source_id": "S1"}]
+
+
 def test_workflow_abstains_without_authorized_evidence(principal):
     model_factory = Mock()
     answer_generator = Mock()
@@ -183,6 +212,7 @@ def test_workflow_propagates_retrieval_failure(principal):
     model_factory.assert_not_called()
     answer_generator.assert_not_called()
 
+
 def test_consecutive_workflows_keep_user_state_isolated(chunk):
     first_principal = UserPrincipal(
         user_id="user-one",
@@ -199,9 +229,7 @@ def test_consecutive_workflows_keep_user_state_isolated(chunk):
     second_retrieval = Mock()
     second_retrieval.search.return_value = []
 
-    first_generator = Mock(
-        return_value=("First user's answer. [S1]", [{"source_id": "S1"}])
-    )
+    first_generator = Mock(return_value=("First user's answer. [S1]", [{"source_id": "S1"}]))
     second_generator = Mock()
 
     first_result = execute_rag_workflow(

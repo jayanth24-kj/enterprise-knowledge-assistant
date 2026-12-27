@@ -6,6 +6,7 @@ from typing import Any, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from app.retrieval.chroma_store import RetrievedChunk
+from app.services.rag_service import INSUFFICIENT_EVIDENCE_MARKER
 from app.tools.langchain_tools import create_document_tools
 
 
@@ -65,6 +66,16 @@ def execute_rag_workflow(
             state["chunks"],
             model,
         )
+
+        if answer.strip() == INSUFFICIENT_EVIDENCE_MARKER:
+            return {
+                "status": "insufficient_evidence",
+                "answer": (
+                    "I couldn't find sufficiently relevant information "
+                    "in the documents you are authorized to access."
+                ),
+                "sources": [],
+            }
 
         return {
             "status": "answered",
