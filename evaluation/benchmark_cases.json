@@ -1,0 +1,132 @@
+{
+  "version": 1,
+  "description": "Initial cross-document retrieval benchmark using independently verified evidence",
+  "cases": [
+    {
+      "id": "eviden_desk_hours",
+      "source": "eviden_ingestion_progress_test.pdf",
+      "query": "When is the Knowledge Operations desk open, and when is it closed?",
+      "evidence": "Monday through Friday from 9:00 AM to 5:30 PM IST. The desk is closed on weekends and published company holidays.",
+      "answerable": true
+    },
+    {
+      "id": "eviden_standard_request_target",
+      "source": "eviden_ingestion_progress_test.pdf",
+      "query": "What is the expected turnaround time for a standard request?",
+      "evidence": "Standard request target One business day",
+      "answerable": true
+    },
+    {
+      "id": "eviden_supported_formats",
+      "source": "eviden_ingestion_progress_test.pdf",
+      "query": "Which file formats does the document intake process support?",
+      "evidence": "Supported formats PDF, TXT, Markdown",
+      "answerable": true
+    },
+    {
+      "id": "eviden_chunk_persistence",
+      "source": "eviden_ingestion_progress_test.pdf",
+      "query": "At what point should the persisted chunk count increase during ingestion?",
+      "evidence": "persisted chunk count should increase only after a ChromaDB batch has been successfully written.",
+      "answerable": true
+    },
+    {
+      "id": "eviden_upload_progress_ownership",
+      "source": "eviden_ingestion_progress_test.pdf",
+      "query": "How is upload progress information scoped between users?",
+      "evidence": "Progress information is scoped to the authenticated owner of the upload.",
+      "answerable": true
+    },
+    {
+      "id": "northstar_supplier_retention",
+      "source": "northstar_enterprise_handbook_100_pages.pdf",
+      "query": "How long are completed supplier assessments retained after a contract closes?",
+      "evidence": "Atlas archive retains completed supplier assessments exactly 7 years after contract closure.",
+      "answerable": true
+    },
+    {
+      "id": "northstar_analytics_schedule",
+      "source": "northstar_enterprise_handbook_100_pages.pdf",
+      "query": "At what time and on which days does the Northstar analytics batch start?",
+      "evidence": "Northstar analytics batch starts at 02:40 IST on Tuesdays and Thursdays.",
+      "answerable": true
+    },
+    {
+      "id": "northstar_export_retries",
+      "source": "northstar_enterprise_handbook_100_pages.pdf",
+      "query": "What is the maximum number of retries allowed for the Atlas nightly export?",
+      "evidence": "Atlas nightly export allows a maximum of exactly 4 retries.",
+      "answerable": true
+    },
+    {
+      "id": "northstar_recovery_region",
+      "source": "northstar_enterprise_handbook_100_pages.pdf",
+      "query": "Where is the Meridian records recovery region located?",
+      "evidence": "Meridian records recovery region is Hyderabad.",
+      "answerable": true
+    },
+    {
+      "id": "northstar_recovery_objective",
+      "source": "northstar_enterprise_handbook_100_pages.pdf",
+      "query": "What is the recovery point objective for Meridian records?",
+      "evidence": "Meridian records recovery point objective (RPO) is 35 minutes.",
+      "answerable": true
+    },
+    {
+      "id": "northstar_vendor_approval",
+      "source": "northstar_enterprise_handbook_100_pages.pdf",
+      "query": "At what vendor onboarding risk score is director approval required?",
+      "evidence": "Vendor onboarding risk scores of 72 points or higher require director approval.",
+      "answerable": true
+    },
+    {
+      "id": "northstar_supplier_review_frequency",
+      "source": "northstar_enterprise_handbook_100_pages.pdf",
+      "query": "How frequently must high-risk suppliers be reviewed?",
+      "evidence": "High-risk supplier reviews must occur every 45 calendar days.",
+      "answerable": true
+    },
+    {
+      "id": "northstar_desk_hours",
+      "source": "northstar_enterprise_handbook_100_pages.pdf",
+      "query": "What are the Knowledge Operations desk operating hours and weekly closure days?",
+      "evidence": "Knowledge Operations desk hours are Monday through Friday, 09:00 AM to 05:30 PM IST. The desk is closed on Saturdays, Sundays, and published company holidays.",
+      "answerable": true
+    },
+    {
+      "id": "unanswerable_wifi_password",
+      "source": null,
+      "query": "What is the Wi-Fi password for the Northstar headquarters?",
+      "evidence": null,
+      "answerable": false
+    },
+    {
+      "id": "unanswerable_cafeteria_allowance",
+      "source": null,
+      "query": "What is the monthly cafeteria allowance for employees?",
+      "evidence": null,
+      "answerable": false
+    },
+    {
+      "id": "unanswerable_airfare_limit",
+      "source": null,
+      "query": "What is the maximum reimbursement limit for international business-class airfare?",
+      "evidence": null,
+      "answerable": false
+    },
+    {
+      "id": "unanswerable_employee_bonus",
+      "source": null,
+      "query": "What percentage of annual salary is paid as the employee performance bonus?",
+      "evidence": null,
+      "answerable": false
+    },
+    {
+      "id": "unanswerable_cafeteria_vendor",
+      "source": null,
+      "query": "Which company provides the employee cafeteria catering service?",
+      "evidence": null,
+      "answerable": false
+    }
+  ]
+}

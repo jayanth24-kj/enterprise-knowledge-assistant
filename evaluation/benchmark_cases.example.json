@@ -1,0 +1,20 @@
+﻿{
+  "version": 1,
+  "description": "Document-independent retrieval evaluation dataset",
+  "cases": [
+    {
+      "id": "example_answerable",
+      "source": "REPLACE_WITH_DOCUMENT_FILENAME",
+      "query": "REPLACE_WITH_QUESTION",
+      "evidence": "REPLACE_WITH_EXACT_TEXT_FROM_DOCUMENT",
+      "answerable": true
+    },
+    {
+      "id": "example_unanswerable",
+      "source": null,
+      "query": "REPLACE_WITH_UNANSWERABLE_QUESTION",
+      "evidence": null,
+      "answerable": false
+    }
+  ]
+}

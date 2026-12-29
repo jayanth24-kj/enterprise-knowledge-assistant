@@ -384,13 +384,14 @@ def test_unauthenticated_principal_does_not_call_reranker(environment):
     assert results == []
     assert reranker.received_passages is None
 
-def test_embedding_threshold_also_applies_when_reranker_enabled(environment):
+def test_low_cosine_candidate_reaches_reranker_when_enabled(environment):
     reranker = FakeReranker(scores=[2.0])
 
     store = environment["create_store"](
         [make_document("Weak similarity passage.", distance=0.8)],
         reranker=reranker,
         relevance_threshold=0.50,
+        local_reranker_min_relevance_score=0.30,
         local_reranker_score_threshold=0.0,
     )
 
@@ -399,7 +400,9 @@ def test_embedding_threshold_also_applies_when_reranker_enabled(environment):
         environment["UserPrincipal"](user_id="alice"),
     )
 
-    assert results == []
+    assert reranker.received_passages == ["Weak similarity passage."]
+    assert len(results) == 1
+    assert results[0].content == "Weak similarity passage."
 
 def test_borderline_candidate_reaches_reranker(environment):
     reranker = FakeReranker(scores=[1.0])

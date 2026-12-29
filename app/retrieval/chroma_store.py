@@ -503,11 +503,10 @@ class ChromaVectorStore:
 
                 authorized_count += 1
                 score = max(0.0, min(1.0, 1.0 - float(distance)))
-
                 if best_authorized_score is None or score > best_authorized_score:
                     best_authorized_score = score
 
-                if score < candidate_relevance_threshold:
+                if self.reranker is None and score < candidate_relevance_threshold:
                     below_threshold_count += 1
                     continue
 
