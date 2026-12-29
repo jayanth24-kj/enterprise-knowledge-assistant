@@ -41,6 +41,11 @@ class FakeValidator:
         return self.principal
 
 
+class FakeReranker:
+    def score(self, query: str, passages: list[str]) -> list[float]:
+        return [2.5] * len(passages)
+
+
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
     return Settings(
@@ -154,6 +159,30 @@ def test_matching_role_can_retrieve_document(
     assert data["results"][0]["source"] == "security-policy.md"
     assert data["results"][0]["page_number"] == 1
     assert data["results"][0]["relevance_score"] >= 0.50
+
+
+def test_search_api_serializes_the_reranker_score(
+    client: TestClient,
+    store: ChromaVectorStore,
+    monkeypatch,
+) -> None:
+    seed_document(store)
+    monkeypatch.setattr(store, "reranker", FakeReranker())
+    authenticate(
+        client,
+        UserPrincipal(
+            user_id="employee-1",
+            roles=("knowledge-reader",),
+        ),
+    )
+
+    response = client.post(
+        "/retrieval/search",
+        json={"query": "security policy"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["results"][0]["relevance_score"] == pytest.approx(2.5)
 
 
 def test_unrelated_user_receives_no_document_chunks(
@@ -735,7 +764,10 @@ def test_extract_automatic_schema_requires_explicit_permission(
 
     response = client.post(
         "/retrieval/extract",
-        json={"query": "Extract employee name and employee ID"},
+        json={
+            "query": "Extract employee name and employee ID",
+            "allow_external_processing": True,
+        },
     )
 
     assert response.status_code == 403
@@ -769,7 +801,10 @@ def test_extract_automatic_schema_uses_generated_fields(
 
     response = client.post(
         "/retrieval/extract",
-        json={"query": "Extract employee name and employee ID"},
+        json={
+            "query": "Extract employee name and employee ID",
+            "allow_external_processing": True,
+        },
     )
 
     assert response.status_code == 200
@@ -777,6 +812,31 @@ def test_extract_automatic_schema_uses_generated_fields(
     assert data["schema_generation"] == "automatic"
     assert data["fields_count"] == 2
     assert data["fields_found"] == 0
+
+
+def test_extract_automatic_schema_requires_request_consent(
+    client: TestClient,
+    monkeypatch,
+) -> None:
+    from app.api.routes import extraction as extraction_route
+
+    authenticate(client, UserPrincipal(user_id="employee-1"))
+    app.state.settings = app.state.settings.model_copy(
+        update={"extraction_schema_external_data_enabled": True}
+    )
+    monkeypatch.setattr(
+        extraction_route,
+        "generate_extraction_fields",
+        lambda *args: pytest.fail("Schema generation must not run without consent."),
+    )
+
+    response = client.post(
+        "/retrieval/extract",
+        json={"query": "Extract employee name and employee ID"},
+    )
+
+    assert response.status_code == 403
+    assert "request consent" in response.json()["message"]
 
 
 def test_extract_explicit_fields_do_not_require_llm_permission(
@@ -892,7 +952,7 @@ def test_extract_automatic_schema_searches_using_field_definitions(
         update={"extraction_schema_external_data_enabled": True}
     )
 
-    captured = {}
+    captured = {"retrieval_queries": []}
 
     def fake_generation(query, settings):
         captured["original_query"] = query
@@ -911,7 +971,7 @@ def test_extract_automatic_schema_searches_using_field_definitions(
 
     class FakeService:
         def search(self, query, principal, top_k):
-            captured["retrieval_query"] = query
+            captured["retrieval_queries"].append(query)
             captured["principal"] = principal
             captured["top_k"] = top_k
             return []
@@ -936,19 +996,23 @@ def test_extract_automatic_schema_searches_using_field_definitions(
 
     response = client.post(
         "/retrieval/extract",
-        json={"query": original_query},
+        json={
+            "query": original_query,
+            "allow_external_processing": True,
+        },
     )
 
     assert response.status_code == 200
     assert captured["original_query"] == original_query
-    assert captured["retrieval_query"] != original_query
-
-    retrieval_query = captured["retrieval_query"].casefold()
-    assert "employee name" in retrieval_query
-    assert "employee full name" in retrieval_query
-    assert "employee id" in retrieval_query
-    assert "employee identifier" in retrieval_query
-    assert "do not guess" not in retrieval_query
+    assert len(captured["retrieval_queries"]) == 2
+    first_query, second_query = [item.casefold() for item in captured["retrieval_queries"]]
+    assert "employee name" in first_query
+    assert "employee full name" in first_query
+    assert "employee id" not in first_query
+    assert "employee id" in second_query
+    assert "employee identifier" in second_query
+    assert "employee name" not in second_query
+    assert all("do not guess" not in item for item in captured["retrieval_queries"])
 
     assert captured["principal"].user_id == "employee-1"
     assert captured["top_k"] == 5
@@ -956,3 +1020,100 @@ def test_extract_automatic_schema_searches_using_field_definitions(
     data = response.json()
     assert data["schema_generation"] == "automatic"
     assert data["results_count"] == 0
+
+
+def test_extract_sends_only_authorized_evidence_after_both_opt_ins(
+    client: TestClient,
+    store: ChromaVectorStore,
+    monkeypatch,
+) -> None:
+    import json
+
+    import app.llm.provider as provider_module
+
+    content = "Enterprise security policy and knowledge retrieval."
+    seed_document(store)
+    private_content = "Mallory private security policy and credentials."
+    private_security = DocumentSecurityMetadata(
+        classification="restricted",
+        owner_id="mallory",
+        department="engineering",
+        allowed_roles=(),
+    )
+    store.add_chunks(
+        [
+            DocumentChunk(
+                content=private_content,
+                metadata={
+                    "document_id": "mallory-private-document",
+                    "source": "mallory-private.txt",
+                    "file_type": "txt",
+                    "chunk_id": "mallory-private-chunk",
+                    "chunk_index": 0,
+                    "chunk_count": 1,
+                    "chunk_size": len(private_content),
+                    "page_number": 1,
+                    **private_security.to_metadata(policy_configured=True),
+                },
+            )
+        ]
+    )
+    app.state.settings = app.state.settings.model_copy(
+        update={"llm_external_data_enabled": True}
+    )
+    authenticate(client, UserPrincipal(user_id="document-owner"))
+    captured = {}
+
+    class FakeModel:
+        def invoke(self, messages):
+            captured["messages"] = messages
+            return type(
+                "Response",
+                (),
+                {
+                    "content": json.dumps(
+                        {
+                            "candidates": [
+                                {
+                                    "value": "security policy",
+                                    "evidence": [
+                                        {
+                                            "quote": content,
+                                            "evidence_index": 0,
+                                        }
+                                    ],
+                                }
+                            ]
+                        }
+                    )
+                },
+            )()
+
+    monkeypatch.setattr(
+        provider_module,
+        "build_chat_model",
+        lambda _settings: FakeModel(),
+    )
+
+    response = client.post(
+        "/retrieval/extract",
+        json={
+            "query": "Find the security policy statement",
+            "fields": [
+                {
+                    "name": "Security policy statement",
+                    "aliases": ["policy statement"],
+                }
+            ],
+            "allow_external_processing": True,
+        },
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["llm_assisted"] is True
+    assert data["fields"][0]["value"] == "security policy"
+    assert data["fields"][0]["evidence"][0]["text"] == content
+    assert data["fields"][0]["evidence"][0]["document_id"] == "document-123"
+    assert content in captured["messages"][1].content
+    assert private_content not in captured["messages"][1].content

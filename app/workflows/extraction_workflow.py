@@ -22,10 +22,18 @@ def execute_extraction_workflow(
     principal: Any,
     retrieval_service: Any,
     top_k: int = 5,
+    *,
+    settings: Any = None,
+    allow_external_processing: bool = False,
 ) -> dict:
     """Execute structured extraction through the shared authorized tool."""
 
-    tools = create_document_tools(principal, retrieval_service)
+    tools = create_document_tools(
+        principal,
+        retrieval_service,
+        settings=settings,
+        allow_external_processing=allow_external_processing,
+    )
     extraction_tool = tools["extract_structured_fields"]
 
     def validate_request(state: ExtractionWorkflowState) -> dict:

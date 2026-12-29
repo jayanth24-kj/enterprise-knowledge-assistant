@@ -83,7 +83,8 @@ def create_mcp_server() -> FastMCP:
         description=(
             "Extract named text, date, time, number, currency, email, or phone "
             "fields from enterprise documents accessible to the authenticated user. "
-            "Extraction is deterministic and uses local authorized passages only."
+            "External document processing requires allow_external_processing=true "
+            "and server approval; otherwise extraction remains local."
         ),
     )
     async def extract_structured_fields_tool(
@@ -91,6 +92,7 @@ def create_mcp_server() -> FastMCP:
         fields: list[dict[str, Any]],
         ctx: Context,
         top_k: int = 5,
+        allow_external_processing: bool = False,
     ) -> dict[str, Any]:
         """Extract typed fields from authorized document passages."""
 
@@ -98,6 +100,7 @@ def create_mcp_server() -> FastMCP:
             query=query,
             fields=fields,
             top_k=top_k,
+            allow_external_processing=allow_external_processing,
         )
 
         request = get_request(ctx)
@@ -111,6 +114,8 @@ def create_mcp_server() -> FastMCP:
             principal,
             service,
             payload.top_k,
+            settings=request.app.state.settings,
+            allow_external_processing=payload.allow_external_processing,
         )
 
     return server

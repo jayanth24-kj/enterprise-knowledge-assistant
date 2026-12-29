@@ -2,7 +2,14 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    field_validator,
+    model_validator,
+)
 
 
 class ExtractionField(BaseModel):
@@ -46,6 +53,7 @@ class ExtractionRequest(BaseModel):
     query: str = Field(min_length=1, max_length=4000)
     fields: list[ExtractionField] | None = Field(default=None, min_length=1, max_length=20)
     top_k: int = Field(default=5, ge=1, le=20)
+    allow_external_processing: StrictBool = False
 
     @field_validator("query")
     @classmethod

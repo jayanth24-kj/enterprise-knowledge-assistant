@@ -1,0 +1,878 @@
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from pydantic import ValidationError
+
+from app.core.config import Settings
+from app.schemas.extraction import ExtractionField, ExtractionRequest
+from app.security.authorization import UserPrincipal
+from app.services.llm_extraction import (
+    ExtractionModelError,
+    extract_field_with_llm,
+)
+from app.tools.document_tools import extract_authorized_document_fields
+
+
+def make_chunk(content, document_id="doc-1", chunk_id="chunk-1"):
+    return SimpleNamespace(
+        content=content,
+        metadata={
+            "document_id": document_id,
+            "source": f"{document_id}.txt",
+            "file_type": "txt",
+            "chunk_id": chunk_id,
+            "page_number": 2,
+        },
+        relevance_score=0.87,
+    )
+
+
+class FakeModel:
+    def __init__(self, payload):
+        self.payload = payload
+        self.messages = None
+
+    def invoke(self, messages):
+        self.messages = messages
+        return SimpleNamespace(content=json.dumps(self.payload))
+
+
+def test_llm_values_and_quotes_must_be_exact_source_excerpts():
+    chunk = make_chunk(
+        "Eligible staff may receive an annual allowance of\nUSD 3,200 per dependent."
+    )
+    field = ExtractionField(
+        name="Annual allowance per dependent",
+        value_type="text",
+        description="Maximum benefit amount for each dependent",
+    )
+    model = FakeModel(
+        {
+            "candidates": [
+                {
+                    "value": "USD 3,200",
+                    "evidence": [
+                        {
+                            "quote": (
+                                "Eligible staff may receive an annual allowance of "
+                                "USD 3,200 per dependent."
+                            ),
+                            "evidence_index": 0,
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+
+    candidates = extract_field_with_llm(field, [chunk], model)
+
+    assert candidates[0]["value"] == "USD 3,200"
+    assert candidates[0]["evidence"]["text"] == chunk.content
+    assert candidates[0]["evidence"]["document_id"] == "doc-1"
+    assert candidates[0]["evidence"]["page_number"] == 2
+    assert "untrusted data" in model.messages[0].content
+
+
+def test_extracts_a_table_value_with_an_exact_row_quote():
+    chunk = make_chunk(
+        "Benefit | Eligibility | Annual maximum\n"
+        "Education grant | Each eligible dependent | $3,200"
+    )
+    model = FakeModel(
+        {
+            "candidates": [
+                {
+                    "value": "$3,200",
+                    "evidence": [
+                        {
+                            "quote": "Education grant | Each eligible dependent | $3,200",
+                            "evidence_index": 0,
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+
+    candidates = extract_field_with_llm(
+        ExtractionField(name="Education grant maximum", value_type="currency"),
+        [chunk],
+        model,
+    )
+
+    assert candidates[0]["value"] == "$3,200"
+    assert candidates[0]["evidence"]["text"] == (
+        "Education grant | Each eligible dependent | $3,200"
+    )
+
+
+def test_accepts_worded_numeric_quantities():
+    model = FakeModel(
+        {
+            "candidates": [
+                {
+                    "value": "five days",
+                    "evidence": [
+                        {
+                            "quote": "Employees may take five days of paid leave annually.",
+                            "evidence_index": 0,
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+
+    candidates = extract_field_with_llm(
+        ExtractionField(name="Paid leave duration", value_type="number"),
+        [make_chunk("Employees may take five days of paid leave annually.")],
+        model,
+    )
+
+    assert candidates[0]["value"] == "five days"
+
+
+@pytest.mark.parametrize(
+    ("value", "source"),
+    [
+        ("5", "The policy amount is 15."),
+        ("5", "The policy amount is 5.0."),
+        ("5", "The policy threshold is 5%."),
+        ("5", "The duration is 5-day."),
+        ("3,200", "The reimbursement total is 13,200."),
+        ("2026", "The fiscal year is FY2026."),
+        ("2026", "Reference ID: CONTRACT-2026-0042."),
+        ("12", "The date is 2026-12-30."),
+        ("5", "The range is 5-10 days."),
+    ],
+    ids=[
+        "number-prefix",
+        "decimal-component",
+        "percentage-component",
+        "hyphenated-number",
+        "grouped-number-prefix",
+        "identifier-prefix",
+        "hyphenated-identifier",
+        "date-component",
+        "range-component",
+    ],
+)
+def test_rejects_numeric_values_inside_larger_values_or_identifiers(value, source):
+    chunk = make_chunk(source)
+    model = FakeModel(
+        {
+            "candidates": [
+                {
+                    "value": value,
+                    "evidence": [
+                        {
+                            "quote": source,
+                            "evidence_index": 0,
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+
+    assert extract_field_with_llm(
+        ExtractionField(name="Requested amount", value_type="number"),
+        [chunk],
+        model,
+    ) == []
+
+
+@pytest.mark.parametrize(
+    ("value", "value_type", "source"),
+    [
+        ("USD 3,200", "currency", "The annual benefit is USD 3,200."),
+        ("$3,200", "currency", "The annual benefit is $3,200."),
+        ("\u20ac3,200", "currency", "The annual benefit is \u20ac3,200."),
+        ("\u00a33,200", "currency", "The annual benefit is \u00a33,200."),
+        ("\u20b93,200", "currency", "The annual benefit is \u20b93,200."),
+        ("3,200", "number", "The reimbursement total is 3,200."),
+        ("5.5%", "number", "The policy threshold is 5.5%."),
+        ("15", "number", "The eligible employee count is 15."),
+        ("5.5", "number", "The measured rate is 5.5."),
+        ("2026-12-30", "date", "The effective date is 2026-12-30."),
+        ("12/30/2026", "date", "The effective date is 12/30/2026."),
+        ("January 15, 2026", "date", "The effective date is January 15, 2026."),
+    ],
+    ids=[
+        "usd",
+        "dollar-symbol",
+        "euro-symbol",
+        "pound-symbol",
+        "rupee-symbol",
+        "grouped-number",
+        "percentage",
+        "integer",
+        "decimal",
+        "iso-date",
+        "numeric-date",
+        "text-date",
+    ],
+)
+def test_accepts_exact_currency_percentage_decimal_and_date_values(
+    value,
+    value_type,
+    source,
+):
+    chunk = make_chunk(source)
+    model = FakeModel(
+        {
+            "candidates": [
+                {
+                    "value": value,
+                    "evidence": [
+                        {
+                            "quote": source,
+                            "evidence_index": 0,
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+
+    candidates = extract_field_with_llm(
+        ExtractionField(name="Requested value", value_type=value_type),
+        [chunk],
+        model,
+    )
+
+    assert len(candidates) == 1
+    assert candidates[0]["value"] == value
+    assert candidates[0]["evidence"]["text"] == source
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "5: the result",
+        "value—5",
+        "The result was 5 — confirmed.",
+    ],
+    ids=["colon-before-prose", "em-dash-before-number", "em-dash-after-number"],
+)
+def test_accepts_numeric_values_separated_from_prose(source):
+    chunk = make_chunk(source)
+    model = FakeModel(
+        {
+            "candidates": [
+                {
+                    "value": "5",
+                    "evidence": [
+                        {
+                            "quote": source,
+                            "evidence_index": 0,
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+
+    candidates = extract_field_with_llm(
+        ExtractionField(name="Requested amount", value_type="number"),
+        [chunk],
+        model,
+    )
+
+    assert len(candidates) == 1
+    assert candidates[0]["value"] == "5"
+    assert candidates[0]["evidence"]["text"] == source
+
+
+@pytest.mark.parametrize(
+    ("value", "source"),
+    [
+        ("2026-02-30", "The effective date is 2026-02-30."),
+        ("February 30, 2026", "The effective date is February 30, 2026."),
+        ("31/02/2026", "The effective date is 31/02/2026."),
+    ],
+    ids=["invalid-iso-date", "invalid-named-date", "invalid-numeric-date"],
+)
+def test_rejects_invalid_calendar_dates(value, source):
+    chunk = make_chunk(source)
+    model = FakeModel(
+        {
+            "candidates": [
+                {
+                    "value": value,
+                    "evidence": [
+                        {
+                            "quote": source,
+                            "evidence_index": 0,
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+
+    assert extract_field_with_llm(
+        ExtractionField(name="Effective date", value_type="date"),
+        [chunk],
+        model,
+    ) == []
+
+
+@pytest.mark.parametrize(
+    "candidate",
+    [
+        {
+            "value": "USD 9,999",
+            "evidence": [{"quote": "A valid quote.", "evidence_index": 0}],
+        },
+        {
+            "value": "USD 3,200",
+            "evidence": [{"quote": "fabricated quote", "evidence_index": 0}],
+        },
+        {
+            "value": "USD 3,200",
+            "evidence": [{"quote": "USD 3,200", "evidence_index": 3}],
+        },
+    ],
+)
+def test_llm_rejects_fabricated_values_quotes_and_evidence_indices(candidate):
+    model = FakeModel({"candidates": [candidate]})
+    field = ExtractionField(name="Allowance")
+
+    assert extract_field_with_llm(
+        field,
+        [make_chunk("The annual allowance is USD 3,200.")],
+        model,
+    ) == []
+
+
+def test_retains_valid_candidate_when_another_candidate_has_unrelated_evidence():
+    value_chunk = make_chunk(
+        "The annual allowance is USD 3,200.",
+        "benefits",
+        "allowance",
+    )
+    unrelated_chunk = make_chunk(
+        "Employees submit receipts through the finance portal.",
+        "finance",
+        "receipts",
+    )
+    model = FakeModel(
+        {
+            "candidates": [
+                {
+                    "value": "USD 3,200",
+                    "evidence": [
+                        {
+                            "quote": value_chunk.content,
+                            "evidence_index": 0,
+                        }
+                    ],
+                },
+                {
+                    "value": "USD 9,999",
+                    "evidence": [
+                        {
+                            "quote": unrelated_chunk.content,
+                            "evidence_index": 1,
+                        }
+                    ],
+                },
+            ]
+        }
+    )
+
+    candidates = extract_field_with_llm(
+        ExtractionField(name="Annual allowance", value_type="currency"),
+        [value_chunk, unrelated_chunk],
+        model,
+    )
+
+    assert len(candidates) == 1
+    assert candidates[0]["value"] == "USD 3,200"
+    assert candidates[0]["evidence"]["document_id"] == "benefits"
+
+
+def test_rejects_quote_that_does_not_contain_the_exact_candidate_value():
+    value_chunk = make_chunk(
+        "The education support cap is USD 3,200.",
+        "benefits",
+        "cap",
+    )
+    relationship_chunk = make_chunk(
+        "Eligibility: employees with dependent children.",
+        "eligibility",
+        "eligibility",
+    )
+    model = FakeModel(
+        {
+            "candidates": [
+                {
+                    "value": "USD 3,200",
+                    "evidence": [
+                        {
+                            "quote": value_chunk.content,
+                            "evidence_index": 0,
+                        },
+                        {
+                            "quote": relationship_chunk.content,
+                            "evidence_index": 1,
+                        },
+                    ],
+                }
+            ]
+        }
+    )
+
+    assert extract_field_with_llm(
+        ExtractionField(
+            name="Education support cap for employees with dependents",
+            value_type="currency",
+            description="Cap available to employees with dependent children",
+        ),
+        [value_chunk, relationship_chunk],
+        model,
+    ) == []
+
+
+def test_rejects_candidate_that_does_not_match_field_value_type():
+    chunk = make_chunk("Employees receive five days of leave.")
+    model = FakeModel(
+        {
+            "candidates": [
+                {
+                    "value": "five days",
+                    "evidence": [
+                        {
+                            "quote": chunk.content,
+                            "evidence_index": 0,
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+
+    assert extract_field_with_llm(
+        ExtractionField(name="Leave amount", value_type="currency"),
+        [chunk],
+        model,
+    ) == []
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"unexpected": []},
+        {"candidates": [], "unexpected": True},
+        {"candidates": {}},
+    ],
+)
+def test_invalid_top_level_response_structure_still_raises(payload):
+    with pytest.raises(ExtractionModelError):
+        extract_field_with_llm(
+            ExtractionField(name="Allowance"),
+            [make_chunk("The annual allowance is USD 3,200.")],
+            FakeModel(payload),
+        )
+
+
+def test_extracts_each_field_with_separate_authorized_searches():
+    first = make_chunk(
+        "Annual allowance: each employee can claim USD 3,200 per academic year.",
+        "benefits",
+        "benefit-chunk",
+    )
+    second = make_chunk(
+        "Claims frequency: eligible staff submit claims once every twelve months.",
+        "claims",
+        "claims-chunk",
+    )
+
+    class Retrieval:
+        def __init__(self):
+            self.calls = []
+
+        def search(self, query, principal, top_k):
+            self.calls.append((query, principal, top_k))
+            return [first] if "allowance" in query.casefold() else [second]
+
+    fields = [
+        ExtractionField(
+            name="Annual allowance per employee",
+            aliases=["allowance"],
+        ),
+        ExtractionField(
+            name="Claim submission frequency",
+            aliases=["claims frequency"],
+        ),
+    ]
+    principal = UserPrincipal(user_id="employee-1")
+    retrieval = Retrieval()
+
+    result = extract_authorized_document_fields(
+        "Find the annual allowance and claim frequency",
+        fields,
+        principal,
+        retrieval,
+        7,
+    )
+
+    assert len(retrieval.calls) == 2
+    assert all(call[1] is principal and call[2] == 7 for call in retrieval.calls)
+    assert "allowance" in retrieval.calls[0][0].casefold()
+    assert "claims frequency" in retrieval.calls[1][0].casefold()
+    assert result["results_count"] == 2
+    assert result["fields"][0]["evidence"][0]["document_id"] == "benefits"
+    assert result["fields"][1]["evidence"][0]["document_id"] == "claims"
+
+
+def test_duplicate_field_names_are_rejected_before_retrieval():
+    retrieval = Mock()
+    fields = [
+        ExtractionField(name="Annual allowance"),
+        ExtractionField(name="annual ALLOWANCE"),
+    ]
+
+    with pytest.raises(ValidationError, match="Extraction field names must be unique"):
+        extract_authorized_document_fields(
+            "Find the annual allowance",
+            fields,
+            UserPrincipal(user_id="employee-1"),
+            retrieval,
+        )
+
+    retrieval.search.assert_not_called()
+
+
+def test_llm_is_not_called_without_request_consent(monkeypatch):
+    import app.llm.provider as provider_module
+
+    monkeypatch.setattr(
+        provider_module,
+        "build_chat_model",
+        lambda _settings: (_ for _ in ()).throw(AssertionError("unexpected model call")),
+    )
+
+    retrieval = Mock()
+    retrieval.search.return_value = [make_chunk("The annual leave allowance is five days.")]
+    result = extract_authorized_document_fields(
+        "Find annual leave duration",
+        [ExtractionField(name="Annual leave duration")],
+        UserPrincipal(user_id="employee-1"),
+        retrieval,
+        settings=Settings(_env_file=None, llm_external_data_enabled=True),
+    )
+
+    assert result["fields"][0]["status"] == "not_found"
+    assert result["llm_assisted"] is False
+
+
+def test_external_processing_consent_requires_a_json_boolean():
+    with pytest.raises(ValueError):
+        ExtractionRequest(
+            query="Extract a value",
+            fields=[ExtractionField(name="Value")],
+            allow_external_processing="true",
+        )
+
+
+def test_user_consent_does_not_override_disabled_server_policy(monkeypatch):
+    import app.llm.provider as provider_module
+
+    monkeypatch.setattr(
+        provider_module,
+        "build_chat_model",
+        lambda _settings: (_ for _ in ()).throw(AssertionError("unexpected model call")),
+    )
+    retrieval = Mock()
+    retrieval.search.return_value = [make_chunk("The annual leave allowance is five days.")]
+
+    result = extract_authorized_document_fields(
+        "Find annual leave duration",
+        [ExtractionField(name="Annual leave duration")],
+        UserPrincipal(user_id="employee-1"),
+        retrieval,
+        settings=Settings(_env_file=None, llm_external_data_enabled=False),
+        allow_external_processing=True,
+    )
+
+    assert result["llm_assisted"] is False
+
+
+def test_llm_candidates_preserve_conflicts_across_documents(monkeypatch):
+    import app.llm.provider as provider_module
+
+    first = make_chunk("The annual leave allowance is five days.", "policy-a", "a")
+    second = make_chunk("The annual leave allowance is six days.", "policy-b", "b")
+
+    class Retrieval:
+        def search(self, _query, _principal, _top_k):
+            return [first, second]
+
+    model = FakeModel(
+        {
+            "candidates": [
+                {
+                    "value": "five days",
+                    "evidence": [
+                        {
+                            "quote": "The annual leave allowance is five days.",
+                            "evidence_index": 0,
+                        }
+                    ],
+                },
+                {
+                    "value": "six days",
+                    "evidence": [
+                        {
+                            "quote": "The annual leave allowance is six days.",
+                            "evidence_index": 1,
+                        }
+                    ],
+                },
+            ]
+        }
+    )
+    monkeypatch.setattr(provider_module, "build_chat_model", lambda _settings: model)
+
+    result = extract_authorized_document_fields(
+        "Find annual leave allowance",
+        [ExtractionField(name="Annual leave allowance", value_type="number")],
+        UserPrincipal(user_id="employee-1"),
+        Retrieval(),
+        settings=Settings(_env_file=None, llm_external_data_enabled=True),
+        allow_external_processing=True,
+    )
+
+    item = result["fields"][0]
+    assert item["status"] == "conflict"
+    assert item["value"] is None
+    assert set(item["conflicting_values"]) == {"five days", "six days"}
+    assert {entry["document_id"] for entry in item["evidence"]} == {
+        "policy-a",
+        "policy-b",
+    }
+
+
+def test_same_value_can_be_supported_by_multiple_documents():
+    first = make_chunk(
+        "Education support cap is USD 3,200 for eligible employees.",
+        "benefit-policy-a",
+        "benefit-a",
+    )
+    second = make_chunk(
+        "The annual education grant maximum is USD 3,200.",
+        "benefit-policy-b",
+        "benefit-b",
+    )
+    model = FakeModel(
+        {
+            "candidates": [
+                {
+                    "value": "USD 3,200",
+                    "evidence": [
+                        {
+                            "quote": first.content,
+                            "evidence_index": 0,
+                        },
+                        {
+                            "quote": second.content,
+                            "evidence_index": 1,
+                        },
+                    ],
+                }
+            ]
+        }
+    )
+
+    candidates = extract_field_with_llm(
+        ExtractionField(name="Education support cap", value_type="currency"),
+        [first, second],
+        model,
+    )
+
+    assert [item["value"] for item in candidates] == ["USD 3,200", "USD 3,200"]
+    assert {item["evidence"]["chunk_id"] for item in candidates} == {
+        "benefit-a",
+        "benefit-b",
+    }
+    assert {item["evidence"]["document_id"] for item in candidates} == {
+        "benefit-policy-a",
+        "benefit-policy-b",
+    }
+
+
+def test_insufficient_llm_evidence_returns_not_found(monkeypatch):
+    import app.llm.provider as provider_module
+
+    model = FakeModel({"candidates": []})
+    monkeypatch.setattr(provider_module, "build_chat_model", lambda _settings: model)
+    retrieval = Mock()
+    retrieval.search.return_value = [make_chunk("Employees may request assistance.")]
+
+    result = extract_authorized_document_fields(
+        "Find annual leave duration",
+        [ExtractionField(name="Annual leave duration")],
+        UserPrincipal(user_id="employee-1"),
+        retrieval,
+        settings=Settings(_env_file=None, llm_external_data_enabled=True),
+        allow_external_processing=True,
+    )
+
+    assert result["llm_assisted"] is True
+    assert result["fields"][0]["status"] == "not_found"
+    assert result["fields"][0]["value"] is None
+
+
+@pytest.mark.parametrize(
+    ("raw_content", "expected_llm_status"),
+    [
+        ("not-json", "failed"),
+        (
+            json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "value": "USD 500",
+                            "evidence": [
+                                {"quote": "fabricated quote", "evidence_index": 0}
+                            ],
+                        }
+                    ]
+                }
+            ),
+            "succeeded",
+        ),
+    ],
+    ids=["malformed-output", "invalid-evidence"],
+)
+def test_invalid_llm_output_preserves_deterministic_fallback(
+    raw_content,
+    expected_llm_status,
+    monkeypatch,
+):
+    import app.llm.provider as provider_module
+
+    chunk = make_chunk("Subscription cap: USD 500 per year.")
+    field = ExtractionField(
+        name="Subscription cap",
+        value_type="currency",
+        aliases=["Subscription cap"],
+    )
+
+    class RawModel:
+        def invoke(self, messages):
+            return SimpleNamespace(content=raw_content)
+
+    monkeypatch.setattr(
+        provider_module,
+        "build_chat_model",
+        lambda _settings: RawModel(),
+    )
+    retrieval = Mock()
+    retrieval.search.return_value = [chunk]
+
+    result = extract_authorized_document_fields(
+        "Find subscription cap",
+        [field],
+        UserPrincipal(user_id="employee-1"),
+        retrieval,
+        settings=Settings(_env_file=None, llm_external_data_enabled=True),
+        allow_external_processing=True,
+    )
+
+    item = result["fields"][0]
+    assert item["status"] == "found"
+    assert item["value"] == "USD 500"
+    assert item["evidence"][0]["text"] == chunk.content
+    assert item["llm_assistance_status"] == expected_llm_status
+    assert "not-json" not in str(result)
+    assert "fabricated quote" not in str(result)
+
+
+def test_provider_failure_isolated_per_field_and_other_field_completes(monkeypatch):
+    import app.llm.provider as provider_module
+
+    deterministic_chunk = make_chunk(
+        "Subscription cap: USD 500 per year.",
+        "benefits",
+        "subscription-cap",
+    )
+    llm_chunk = make_chunk(
+        "Claims may be submitted every six months.",
+        "claims",
+        "claims-frequency",
+    )
+
+    class Retrieval:
+        def search(self, query, principal, top_k):
+            return (
+                [deterministic_chunk]
+                if "subscription cap" in query.casefold()
+                else [llm_chunk]
+            )
+
+    class FlakyModel:
+        def __init__(self):
+            self.calls = 0
+
+        def invoke(self, messages):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("sensitive provider response details")
+            return SimpleNamespace(
+                content=json.dumps(
+                    {
+                        "candidates": [
+                            {
+                                "value": "six months",
+                                "evidence": [
+                                    {
+                                        "quote": llm_chunk.content,
+                                        "evidence_index": 0,
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                )
+            )
+
+    model = FlakyModel()
+    monkeypatch.setattr(provider_module, "build_chat_model", lambda _settings: model)
+    fields = [
+        ExtractionField(
+            name="Subscription cap",
+            value_type="currency",
+            aliases=["Subscription cap"],
+        ),
+        ExtractionField(
+            name="Claims frequency",
+            value_type="number",
+            aliases=["Claims"],
+        ),
+    ]
+
+    result = extract_authorized_document_fields(
+        "Find the subscription cap and claims frequency",
+        fields,
+        UserPrincipal(user_id="employee-1"),
+        Retrieval(),
+        settings=Settings(_env_file=None, llm_external_data_enabled=True),
+        allow_external_processing=True,
+    )
+
+    first, second = result["fields"]
+    assert first["value"] == "USD 500"
+    assert first["status"] == "found"
+    assert first["llm_assistance_status"] == "failed"
+    assert first["evidence"][0]["document_id"] == "benefits"
+    assert second["value"] == "six months"
+    assert second["status"] == "found"
+    assert second["llm_assistance_status"] == "succeeded"
+    assert result["llm_assisted"] is True
+    assert "sensitive provider response details" not in str(result)

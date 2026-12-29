@@ -189,6 +189,16 @@ def _evidence_key(evidence: dict) -> tuple:
     )
 
 
+def _source_excerpt(content: str, excerpt: str) -> str | None:
+    words = excerpt.split()
+    if not words:
+        return None
+
+    pattern = r"\s+".join(re.escape(word) for word in words)
+    match = re.search(pattern, content)
+    return match.group(0) if match else None
+
+
 def _evidence_sort_key(evidence: dict) -> float:
     return evidence["relevance_score"]
 
@@ -207,17 +217,17 @@ def _adjacent_value(
         return None
 
     if kind == "duration" and _DURATION.search(next_line):
-        return _DURATION.search(next_line).group(0), f"{line}: {next_line}"
+        return _DURATION.search(next_line).group(0), f"{line}\n{next_line}"
 
     if kind == "formats" and _FORMATS.search(next_line):
         formats = [match.group(0).upper() if match.group(0).casefold() != "markdown"
                    else "Markdown" for match in _FORMATS.finditer(next_line)]
-        return ", ".join(formats), f"{line}: {next_line}"
+        return ", ".join(formats), f"{line}\n{next_line}"
 
     if kind == "classification":
         match = re.fullmatch(r"(Public|Internal|Confidential|Restricted)", next_line, re.IGNORECASE)
         if match:
-            return match.group(0).capitalize(), f"{line}: {next_line}"
+            return match.group(0).capitalize(), f"{line}\n{next_line}"
 
     return None
 
@@ -256,8 +266,11 @@ def _extract_field_candidates(field: ExtractionField, chunks: list) -> tuple[lis
                 continue
 
             value, evidence_text = adjacent
+            exact_evidence = _source_excerpt(content, evidence_text)
+            if exact_evidence is None:
+                continue
             evidence = {
-                "text": evidence_text,
+                "text": exact_evidence,
                 "document_id": str(metadata.get("document_id", "")),
                 "source": metadata.get("source"),
                 "file_type": metadata.get("file_type"),
@@ -366,8 +379,11 @@ def _extract_field_candidates(field: ExtractionField, chunks: list) -> tuple[lis
             if value is None:
                 continue
 
+            exact_evidence = _source_excerpt(content, evidence_text)
+            if exact_evidence is None:
+                continue
             evidence = {
-                "text": evidence_text,
+                "text": exact_evidence,
                 "document_id": str(metadata.get("document_id", "")),
                 "source": metadata.get("source"),
                 "file_type": metadata.get("file_type"),
@@ -396,12 +412,58 @@ def _extract_field_candidates(field: ExtractionField, chunks: list) -> tuple[lis
     return ordered, duplicate_count
 
 
-def extract_structured_fields(fields: list[ExtractionField], chunks: list) -> dict:
+def extract_structured_fields(
+    fields: list[ExtractionField],
+    chunks: list | None = None,
+    *,
+    field_chunks: dict[str, list] | None = None,
+    model_candidates: dict[str, list[dict]] | None = None,
+    llm_assistance_statuses: dict[str, str] | None = None,
+) -> dict:
     """Extract values, detect conflicts and preserve supporting evidence."""
+    field_names = [field.name.casefold() for field in fields]
+    if len(field_names) != len(set(field_names)):
+        raise ValueError("Extraction field names must be unique.")
+
     extracted = []
 
     for field in fields:
-        candidates, duplicate_count = _extract_field_candidates(field, chunks)
+        candidates, duplicate_count = _extract_field_candidates(
+            field,
+            (field_chunks or {}).get(field.name, chunks or []),
+        )
+        llm_candidates = (model_candidates or {}).get(field.name, [])
+
+        candidate_map = {
+            _value_key(candidate["value"]): candidate
+            for candidate in candidates
+        }
+        seen_evidence = {
+            (_evidence_key(evidence), _value_key(candidate["value"]))
+            for candidate in candidate_map.values()
+            for evidence in candidate["evidence"]
+        }
+        for model_candidate in llm_candidates:
+            value = model_candidate["value"]
+            evidence = model_candidate["evidence"]
+            evidence_key = (_evidence_key(evidence), _value_key(value))
+            if evidence_key in seen_evidence:
+                duplicate_count += 1
+                continue
+            seen_evidence.add(evidence_key)
+
+            key = _value_key(value)
+            candidate_map.setdefault(key, {"value": value, "evidence": []})
+            candidate_map[key]["evidence"].append(evidence)
+
+        candidates = list(candidate_map.values())
+        for candidate in candidates:
+            candidate["evidence"].sort(key=_evidence_sort_key, reverse=True)
+        candidates.sort(
+            key=lambda item: item["evidence"][0]["relevance_score"],
+            reverse=True,
+        )
+
         conflicting = len(candidates) > 1
 
         if conflicting:
@@ -431,6 +493,10 @@ def extract_structured_fields(fields: list[ExtractionField], chunks: list) -> di
             "conflicting_values": [item["value"] for item in candidates] if conflicting else [],
             "duplicate_evidence_count": duplicate_count,
             "evidence": all_evidence[:10],
+            "llm_assistance_status": (llm_assistance_statuses or {}).get(
+                field.name,
+                "not_used",
+            ),
         })
 
     found_count = sum(item["status"] == "found" for item in extracted)

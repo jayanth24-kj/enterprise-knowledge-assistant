@@ -301,7 +301,7 @@ def test_malformed_role_policy_fails_closed_at_retrieval(store):
     # Insert a deliberately malformed policy directly to simulate corrupted
     # or externally modified vector-store metadata.
     store.collection.upsert(
-        ids=["corrupt-policy"],
+        ids=[metadata["chunk_id"]],
         embeddings=[FakeEmbeddings().embed_query("test")],
         documents=["Sensitive content."],
         metadatas=[metadata],
@@ -313,6 +313,94 @@ def test_malformed_role_policy_fails_closed_at_retrieval(store):
     )
 
     assert results == []
+
+
+@pytest.mark.parametrize("missing_key", ["document_id", "chunk_id"])
+def test_search_rejects_missing_evidence_identity_metadata(store, missing_key):
+    chunk = make_chunk()
+    metadata = dict(chunk.metadata)
+    metadata.pop(missing_key)
+
+    store.collection.upsert(
+        ids=[chunk.metadata["chunk_id"]],
+        embeddings=[FakeEmbeddings().embed_query("test")],
+        documents=[chunk.content],
+        metadatas=[metadata],
+    )
+
+    results = store.search(
+        "enterprise access policy",
+        UserPrincipal(user_id="alice"),
+    )
+
+    assert results == []
+
+
+def test_search_rejects_chunk_metadata_that_disagrees_with_chroma_id(store):
+    chunk = make_chunk()
+    store.collection.upsert(
+        ids=["different-stored-id"],
+        embeddings=[FakeEmbeddings().embed_query("test")],
+        documents=[chunk.content],
+        metadatas=[dict(chunk.metadata)],
+    )
+
+    results = store.search(
+        "enterprise access policy",
+        UserPrincipal(user_id="alice"),
+    )
+
+    assert results == []
+
+
+def test_search_omits_invalid_optional_metadata_without_dropping_evidence(store):
+    chunk = make_chunk()
+    metadata = dict(chunk.metadata)
+    metadata["page_number"] = 0
+    metadata["source"] = 42
+
+    store.collection.upsert(
+        ids=[chunk.metadata["chunk_id"]],
+        embeddings=[FakeEmbeddings().embed_query("test")],
+        documents=[chunk.content],
+        metadatas=[metadata],
+    )
+
+    results = store.search(
+        "enterprise access policy",
+        UserPrincipal(user_id="alice"),
+    )
+
+    assert len(results) == 1
+    assert "page_number" not in results[0].metadata
+    assert "source" not in results[0].metadata
+
+
+def test_search_accepts_absent_optional_source_and_page_metadata(store):
+    chunk = make_chunk()
+    metadata = dict(chunk.metadata)
+    metadata.pop("source")
+
+    store.add_chunks([DocumentChunk(content=chunk.content, metadata=metadata)])
+
+    results = store.search(
+        "enterprise access policy",
+        UserPrincipal(user_id="alice"),
+    )
+
+    assert len(results) == 1
+    assert "source" not in results[0].metadata
+    assert "page_number" not in results[0].metadata
+
+
+@pytest.mark.parametrize("page_number", [0, -1, True, "1"])
+def test_add_chunks_rejects_invalid_page_number(store, page_number):
+    chunk = make_chunk()
+    metadata = dict(chunk.metadata)
+    metadata["page_number"] = page_number
+
+    with pytest.raises(VectorStoreError, match="Invalid page number"):
+        store.add_chunks([DocumentChunk(content=chunk.content, metadata=metadata)])
 
 
 def test_two_users_cannot_retrieve_each_others_private_documents(store):

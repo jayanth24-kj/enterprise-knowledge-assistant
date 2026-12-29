@@ -18,28 +18,6 @@ from app.workflows.document_workflow import execute_document_workflow
 
 logger = logging.getLogger(__name__)
 
-
-def _build_retrieval_query(fields) -> str:
-    """Build a focused semantic-search query from the requested fields."""
-
-    terms = []
-    seen = set()
-
-    for field in fields:
-        for candidate in (field.name, field.description, *field.aliases):
-            if not isinstance(candidate, str):
-                continue
-
-            normalized = " ".join(candidate.split())
-            key = normalized.casefold()
-
-            if normalized and key not in seen:
-                seen.add(key)
-                terms.append(normalized)
-
-    return " ".join(terms)
-
-
 router = APIRouter(prefix="/retrieval", tags=["Structured Extraction"])
 
 
@@ -59,13 +37,16 @@ async def extract_document_fields(
     schema_generation = "explicit"
 
     if fields is None:
-        if not settings.extraction_schema_external_data_enabled:
+        if (
+            not payload.allow_external_processing
+            or not settings.extraction_schema_external_data_enabled
+        ):
             raise HTTPException(
                 status_code=403,
                 detail=(
                     "Automatic extraction field generation is disabled. "
-                    "It requires explicit approval to send the extraction "
-                    "instruction to the configured LLM provider."
+                    "It requires request consent and server approval to send "
+                    "the extraction instruction to the configured LLM provider."
                 ),
             )
 
@@ -87,15 +68,6 @@ async def extract_document_fields(
             ) from exc
 
     try:
-        if not _build_retrieval_query(fields):
-            raise HTTPException(
-                status_code=422,
-                detail=(
-                    "At least one extraction field must contain a searchable "
-                    "name or alias."
-                ),
-            )
-
         result = await run_in_threadpool(
             execute_document_workflow,
             "extract",
@@ -104,6 +76,8 @@ async def extract_document_fields(
             service,
             payload.top_k,
             fields=fields,
+            settings=settings,
+            allow_external_processing=payload.allow_external_processing,
         )
 
         return {

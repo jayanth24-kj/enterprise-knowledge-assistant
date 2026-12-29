@@ -3,7 +3,7 @@
 import logging
 import math
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Event
 from time import perf_counter
@@ -15,7 +15,7 @@ from chromadb.config import Settings as ChromaSettings
 from app.core.config import Settings, get_settings
 from app.embeddings.nvidia import EmbeddingError
 from app.ingestion.chunker import DocumentChunk
-from app.retrieval.local_reranker import LocalONNXReranker
+from app.retrieval.local_reranker import LocalONNXReranker, RerankerError
 from app.security.authorization import (
     AuthorizationDecision,
     UserPrincipal,
@@ -41,7 +41,7 @@ class IngestionCancelledError(VectorStoreError):
 
 @dataclass(frozen=True)
 class RetrievedChunk:
-    """An authorized document chunk returned by semantic search."""
+    """An authorized chunk with the score used by the active retrieval ranker."""
 
     content: str
     metadata: dict
@@ -114,11 +114,18 @@ class ChromaVectorStore:
         if metadata["access_policy_configured"] is not True:
             raise VectorStoreError("Document access policy is not configured.")
 
-        if not isinstance(metadata["chunk_id"], str) or not metadata["chunk_id"]:
+        if not isinstance(metadata["chunk_id"], str) or not metadata["chunk_id"].strip():
             raise VectorStoreError("Invalid chunk identifier.")
 
-        if not isinstance(metadata["document_id"], str) or not metadata["document_id"]:
+        if not isinstance(metadata["document_id"], str) or not metadata["document_id"].strip():
             raise VectorStoreError("Invalid document identifier.")
+
+        if "page_number" in metadata and (
+            isinstance(metadata["page_number"], bool)
+            or not isinstance(metadata["page_number"], int)
+            or metadata["page_number"] < 1
+        ):
+            raise VectorStoreError("Invalid page number.")
 
         if metadata["classification"] not in {"public", "internal", "confidential", "restricted"}:
             raise VectorStoreError("Invalid document classification.")
@@ -458,6 +465,7 @@ class ChromaVectorStore:
             documents = result["documents"][0]
             metadatas = result["metadatas"][0]
             distances = result["distances"][0]
+            record_ids = result["ids"][0]
 
             candidate_count = len(documents)
             invalid_candidate_count = 0
@@ -467,20 +475,38 @@ class ChromaVectorStore:
             best_authorized_score = None
 
             authorized = []
-            candidate_relevance_threshold = (
-                self.settings.local_reranker_min_relevance_score
-                if self.reranker is not None
-                else self.settings.relevance_threshold
-            )
+            active_score_domain = "cosine"
+            active_score_threshold = self.settings.relevance_threshold
+            if self.reranker is not None:
+                active_score_domain = "reranker_logit"
+                active_score_threshold = self.settings.local_reranker_score_threshold
 
 
-            for content, metadata, distance in zip(
+            for record_id, content, metadata, distance in zip(
+                record_ids,
                 documents,
                 metadatas,
                 distances,
                 strict=True,
             ):
-                if not isinstance(content, str) or not isinstance(metadata, dict):
+                if (
+                    not isinstance(record_id, str)
+                    or not record_id.strip()
+                    or not isinstance(content, str)
+                    or not isinstance(metadata, dict)
+                ):
+                    invalid_candidate_count += 1
+                    continue
+
+                document_id = metadata.get("document_id")
+                chunk_id = metadata.get("chunk_id")
+                if (
+                    not isinstance(document_id, str)
+                    or not document_id.strip()
+                    or not isinstance(chunk_id, str)
+                    or not chunk_id.strip()
+                    or chunk_id != record_id
+                ):
                     invalid_candidate_count += 1
                     continue
 
@@ -506,65 +532,115 @@ class ChromaVectorStore:
                 if best_authorized_score is None or score > best_authorized_score:
                     best_authorized_score = score
 
-                if self.reranker is None and score < candidate_relevance_threshold:
+                if self.reranker is None and score < self.settings.relevance_threshold:
                     below_threshold_count += 1
                     continue
+
+                safe_metadata = dict(metadata)
+                page_number = safe_metadata.get("page_number")
+                if (
+                    "page_number" in safe_metadata
+                    and (
+                        isinstance(page_number, bool)
+                        or not isinstance(page_number, int)
+                        or page_number < 1
+                    )
+                ):
+                    safe_metadata.pop("page_number")
+
+                source = safe_metadata.get("source")
+                if "source" in safe_metadata and (
+                    not isinstance(source, str) or not source.strip()
+                ):
+                    safe_metadata.pop("source")
 
                 authorized.append(
                     RetrievedChunk(
                         content=content,
-                        metadata=dict(metadata),
+                        metadata=safe_metadata,
                         distance=float(distance),
                         relevance_score=score,
                     )
                 )
 
             if self.reranker is not None and authorized:
-                reranker_scores = self.reranker.score(
-                    query.strip(),
-                    [chunk.content for chunk in authorized],
-                )
+                try:
+                    reranker_scores = self.reranker.score(
+                        query.strip(),
+                        [chunk.content for chunk in authorized],
+                    )
 
-                if not isinstance(reranker_scores, list) or len(reranker_scores) != len(authorized):
-                    raise VectorStoreError("Reranker returned an invalid score count.")
-
-                raw_scores = []
-                ranked = []
-                for chunk, reranker_score in zip(authorized, reranker_scores, strict=True):
                     if (
-                        isinstance(reranker_score, bool)
-                        or not isinstance(reranker_score, (int, float))
-                        or not math.isfinite(reranker_score)
+                        not isinstance(reranker_scores, list)
+                        or len(reranker_scores) != len(authorized)
                     ):
-                        raise VectorStoreError("Reranker returned an invalid score.")
+                        raise RerankerError("Reranker returned an invalid score count.")
 
-                    raw_scores.append(float(reranker_score))
-                    if reranker_score >= self.settings.local_reranker_score_threshold:
-                        ranked.append((float(reranker_score), chunk))
+                    raw_scores = []
+                    ranked = []
+                    for chunk, reranker_score in zip(
+                        authorized,
+                        reranker_scores,
+                        strict=True,
+                    ):
+                        if (
+                            isinstance(reranker_score, bool)
+                            or not isinstance(reranker_score, (int, float))
+                            or not math.isfinite(reranker_score)
+                        ):
+                            raise RerankerError("Reranker returned an invalid score.")
 
-                ranked.sort(key=lambda item: item[0], reverse=True)
-                below_threshold_count = authorized_count - len(ranked)
-                authorized = [chunk for _, chunk in ranked]
+                        score = float(reranker_score)
+                        raw_scores.append(score)
+                        if score >= self.settings.local_reranker_score_threshold:
+                            ranked.append(
+                                (score, replace(chunk, relevance_score=score))
+                            )
 
-                logging.getLogger(__name__).info(
-                    "RAG reranker diagnostics: authorized=%d accepted=%d "
-                    "raw_min=%.4f raw_max=%.4f raw_negative=%d "
-                    "accepted_best=%s threshold=%.4f",
-                    authorized_count,
-                    len(authorized),
-                    min(raw_scores),
-                    max(raw_scores),
-                    sum(score < 0 for score in raw_scores),
-                    f"{ranked[0][0]:.4f}" if ranked else "none",
-                    self.settings.local_reranker_score_threshold,
-                )
+                    ranked.sort(key=lambda item: item[0], reverse=True)
+                    below_threshold_count = authorized_count - len(ranked)
+                    authorized = [chunk for _, chunk in ranked]
+
+                    logging.getLogger(__name__).info(
+                        "RAG reranker diagnostics: authorized=%d accepted=%d "
+                        "raw_min=%.4f raw_max=%.4f raw_negative=%d "
+                        "accepted_best=%s threshold=%.4f",
+                        authorized_count,
+                        len(authorized),
+                        min(raw_scores),
+                        max(raw_scores),
+                        sum(score < 0 for score in raw_scores),
+                        f"{ranked[0][0]:.4f}" if ranked else "none",
+                        self.settings.local_reranker_score_threshold,
+                    )
+                except RerankerError as exc:
+                    logging.getLogger(__name__).warning(
+                        "Local reranker failed; using cosine retrieval fallback "
+                        "| error_type=%s",
+                        type(exc).__name__,
+                    )
+                    cosine_fallback = []
+                    for chunk in authorized:
+                        score = max(0.0, min(1.0, 1.0 - chunk.distance))
+                        if score >= self.settings.relevance_threshold:
+                            cosine_fallback.append(
+                                replace(chunk, relevance_score=score)
+                            )
+                    cosine_fallback.sort(
+                        key=lambda chunk: chunk.relevance_score,
+                        reverse=True,
+                    )
+                    authorized = cosine_fallback
+                    below_threshold_count = authorized_count - len(authorized)
+                    active_score_domain = "cosine"
+                    active_score_threshold = self.settings.relevance_threshold
 
             logging.getLogger(__name__).info(
                 "RAG retrieval diagnostics: "
                 "collection_count=%d candidates=%d invalid_candidates=%d "
                 "authorization_denied=%d authorized=%d "
                 "below_threshold=%d accepted=%d "
-                "best_authorized_score=%s threshold=%.4f",
+                "best_cosine_score=%s active_threshold=%.4f score_domain=%s",
                 total,
                 candidate_count,
                 invalid_candidate_count,
@@ -573,7 +649,8 @@ class ChromaVectorStore:
                 below_threshold_count,
                 len(authorized),
                 (f"{best_authorized_score:.4f}" if best_authorized_score is not None else "none"),
-                candidate_relevance_threshold,
+                active_score_threshold,
+                active_score_domain,
             )
 
             return authorized[:limit]

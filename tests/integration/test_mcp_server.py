@@ -52,6 +52,8 @@ def test_extraction_tool_exposes_expected_input_schema():
     assert tool.inputSchema["properties"]["query"]["type"] == "string"
     assert tool.inputSchema["properties"]["fields"]["type"] == "array"
     assert tool.inputSchema["properties"]["top_k"]["default"] == 5
+    assert tool.inputSchema["properties"]["allow_external_processing"]["type"] == "boolean"
+    assert tool.inputSchema["properties"]["allow_external_processing"]["default"] is False
 
 
 @pytest.mark.parametrize("path", ["/mcp", "/mcp/"])

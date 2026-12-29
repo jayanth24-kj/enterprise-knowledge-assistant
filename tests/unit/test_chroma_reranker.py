@@ -26,6 +26,7 @@ class FakeCollection:
 
     def query(self, **kwargs):
         return {
+            "ids": [[item["metadata"]["chunk_id"] for item in self.documents]],
             "documents": [[item["content"] for item in self.documents]],
             "metadatas": [[item["metadata"] for item in self.documents]],
             "distances": [[item["distance"] for item in self.documents]],
@@ -173,6 +174,7 @@ def test_reranker_orders_authorized_results_by_score(environment):
         "Third passage.",
         "First passage.",
     ]
+    assert [item.relevance_score for item in results] == pytest.approx([4.0, 2.0, 0.1])
 
 
 def test_threshold_is_applied_to_reranker_scores(environment):
@@ -219,37 +221,86 @@ def test_top_k_is_applied_after_reranking(environment):
     ]
 
 
-def test_invalid_reranker_scores_fail_closed(environment):
-    reranker = FakeReranker(scores=[float("nan")])
+@pytest.mark.parametrize(
+    "scores",
+    [
+        [float("nan"), 1.0],
+        [float("inf"), 1.0],
+        ["malformed", 1.0],
+        [True, 1.0],
+        [],
+        [1.0],
+        [1.0, 2.0, 3.0],
+        (1.0, 2.0),
+    ],
+)
+def test_invalid_reranker_scores_fall_back_to_cosine(
+    environment,
+    scores,
+    caplog,
+):
+    documents = [
+        make_document("First passage.", distance=0.1),
+        make_document("Second passage.", distance=0.2),
+    ]
+    for index, document in enumerate(documents):
+        document["metadata"]["chunk_id"] = f"chunk-{index}"
+
+    reranker = FakeReranker(scores=scores)
 
     store = environment["create_store"](
-        [make_document("Authorized passage.")],
+        documents,
         reranker=reranker,
     )
 
-    with pytest.raises(environment["VectorStoreError"], match="invalid score"):
-        store.search(
-            "Find relevant information",
-            environment["UserPrincipal"](user_id="alice"),
-        )
-
-
-def test_reranker_failure_fails_closed(environment):
-    reranker = FakeReranker(error=RuntimeError("simulated reranker failure"))
-
-    store = environment["create_store"](
-        [make_document("Authorized passage.")],
-        reranker=reranker,
+    results = store.search(
+        "Find relevant information",
+        environment["UserPrincipal"](user_id="alice"),
     )
 
-    with pytest.raises(
-        environment["VectorStoreError"],
-        match="Unable to complete vector search",
-    ):
-        store.search(
-            "Find relevant information",
-            environment["UserPrincipal"](user_id="alice"),
-        )
+    assert [item.content for item in results] == ["First passage.", "Second passage."]
+    assert [item.relevance_score for item in results] == pytest.approx([0.9, 0.8])
+    assert "using cosine retrieval fallback" in caplog.text
+
+
+def test_reranker_failure_falls_back_to_authorized_cosine_results(
+    environment,
+    caplog,
+):
+    from app.retrieval.local_reranker import RerankerError
+
+    documents = [
+        make_document("First passage.", distance=0.1),
+        make_document("Second passage.", distance=0.2),
+        make_document("Below threshold passage.", distance=0.8),
+        make_document(
+            "Mallory private passage.",
+            owner_id="mallory",
+            distance=0.0,
+        ),
+    ]
+    for index, document in enumerate(documents):
+        document["metadata"]["chunk_id"] = f"chunk-{index}"
+
+    reranker = FakeReranker(error=RerankerError("simulated inference failure"))
+
+    store = environment["create_store"](
+        documents,
+        reranker=reranker,
+        relevance_threshold=0.50,
+    )
+
+    results = store.search(
+        "Find relevant information",
+        environment["UserPrincipal"](user_id="alice"),
+    )
+
+    assert [item.content for item in results] == ["First passage.", "Second passage."]
+    assert [item.relevance_score for item in results] == pytest.approx([0.9, 0.8])
+    assert "using cosine retrieval fallback" in caplog.text
+    assert "error_type=RerankerError" in caplog.text
+    assert all("Mallory" not in item.content for item in results)
+    assert all("Mallory" not in passage for passage in reranker.received_passages)
 
 
 def test_cosine_threshold_path_remains_active_without_reranker(environment):
@@ -286,6 +337,7 @@ def test_candidate_threshold_accepts_relevant_negative_score(environment):
     )
 
     assert len(results) == 1
+    assert results[0].relevance_score == pytest.approx(-0.79411)
 
 
 def test_candidate_threshold_rejects_unanswerable_score(environment):

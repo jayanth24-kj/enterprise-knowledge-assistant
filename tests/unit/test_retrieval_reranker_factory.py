@@ -174,9 +174,10 @@ def test_initialized_service_is_reused(
     reranker_factory.assert_not_called()
 
 
-def test_reranker_initialization_failure_returns_503(
+def test_reranker_initialization_failure_uses_cosine_fallback(
     factory_context,
     monkeypatch,
+    caplog,
 ):
     from app.retrieval.local_reranker import RerankerError
 
@@ -195,12 +196,12 @@ def test_reranker_initialization_failure_returns_503(
         fail_initialization,
     )
 
-    with pytest.raises(context.route.HTTPException) as exc_info:
-        context.route.get_retrieval_service(context.request)
+    service = context.route.get_retrieval_service(context.request)
 
-    assert exc_info.value.status_code == 503
-    assert exc_info.value.detail == "Retrieval provider is not configured or unavailable."
-    assert context.request.app.state.retrieval_service is None
+    assert service.reranker is None
+    assert service.embedding_provider is context.embeddings
+    assert context.request.app.state.retrieval_service is service
+    assert "using cosine retrieval fallback" in caplog.text
 
 
 def test_vector_store_initialization_failure_returns_503(

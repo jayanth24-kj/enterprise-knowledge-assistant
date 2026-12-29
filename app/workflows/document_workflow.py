@@ -22,6 +22,7 @@ class DocumentWorkflowState(TypedDict, total=False):
     model_factory: Any
     answer_generator: Any
     result: dict
+    allow_external_processing: bool
 
 
 def execute_document_workflow(
@@ -35,6 +36,7 @@ def execute_document_workflow(
     settings: Any = None,
     model_factory: Any = None,
     answer_generator: Any = None,
+    allow_external_processing: bool = False,
 ) -> dict:
     """Route an authorized document operation through a parent LangGraph."""
 
@@ -82,6 +84,8 @@ def execute_document_workflow(
             principal=state["principal"],
             retrieval_service=state["retrieval_service"],
             top_k=state["top_k"],
+            settings=state.get("settings"),
+            allow_external_processing=state.get("allow_external_processing", False),
         )
         return {"result": result}
 
@@ -128,6 +132,7 @@ def execute_document_workflow(
             "settings": settings,
             "model_factory": model_factory,
             "answer_generator": answer_generator,
+            "allow_external_processing": allow_external_processing,
         }
     )
 

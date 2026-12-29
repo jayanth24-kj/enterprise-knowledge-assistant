@@ -123,11 +123,18 @@ def get_retrieval_service(request: Request) -> ChromaVectorStore:
         reranker = None
 
         if settings.local_reranker_enabled:
-            reranker = get_local_reranker(
-                settings.local_reranker_model_repo,
-                settings.local_reranker_max_length,
-                settings.local_reranker_batch_size,
-            )
+            try:
+                reranker = get_local_reranker(
+                    settings.local_reranker_model_repo,
+                    settings.local_reranker_max_length,
+                    settings.local_reranker_batch_size,
+                )
+            except RerankerError as exc:
+                logger.warning(
+                    "Local reranker initialization failed; using cosine retrieval fallback "
+                    "| error_type=%s",
+                    type(exc).__name__,
+                )
 
         service = ChromaVectorStore(
             embedding_provider=embeddings,

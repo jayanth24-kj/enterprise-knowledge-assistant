@@ -9,7 +9,13 @@ from app.tools.document_tools import (
 )
 
 
-def create_document_tools(principal, retrieval_service) -> dict:
+def create_document_tools(
+    principal,
+    retrieval_service,
+    *,
+    settings=None,
+    allow_external_processing: bool = False,
+) -> dict:
     """Create request-scoped tools bound to the authenticated principal."""
 
     def search_documents(query: str, top_k: int = 5):
@@ -31,6 +37,8 @@ def create_document_tools(principal, retrieval_service) -> dict:
             principal,
             retrieval_service,
             top_k,
+            settings=settings,
+            allow_external_processing=allow_external_processing,
         )
 
     search_tool = StructuredTool.from_function(
@@ -47,7 +55,8 @@ def create_document_tools(principal, retrieval_service) -> dict:
         name="extract_structured_fields",
         description=(
             "Extract typed fields from enterprise documents authorized for "
-            "the authenticated user. Extraction is deterministic and local."
+            "the authenticated user. External interpretation requires explicit "
+            "request consent and server policy approval."
         ),
     )
 
