@@ -64,3 +64,8 @@ data/
 
 # Local confidential test data
 access_control_test.txt
+
+# Playwright test artifacts
+frontend/test-results/
+frontend/playwright-report/
+frontend/playwright/.cache/
