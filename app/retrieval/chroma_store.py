@@ -353,11 +353,12 @@ def _normalize_source_filename(source: object) -> str:
 
 
 def _format_reranker_passage(content: str, metadata: dict) -> str:
-    """Prepend sanitized source filename for cross-encoder scoring only."""
+    """Prepend sanitized source filename and strip running edge headers for reranking only."""
+    cleaned = _strip_running_headers(content) or content
     label = _normalize_source_filename(metadata.get("source"))
     if not label:
-        return content
-    return f"Document: {label}\n{content}"
+        return cleaned
+    return f"Document: {label}\n{cleaned}"
 
 
 def _filename_stems(source: object) -> set[str]:

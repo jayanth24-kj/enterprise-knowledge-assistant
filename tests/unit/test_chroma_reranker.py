@@ -476,3 +476,73 @@ def test_borderline_candidate_reaches_reranker(environment):
         "Atlas retains supplier assessments for 7 years."
     ]
     assert len(results) == 1
+
+
+def test_format_reranker_passage_strips_running_headers_and_preserves_body():
+    from app.retrieval.chroma_store import _format_reranker_passage
+
+    content = (
+        "ENTERPRISE POLICY HANDBOOK    SECURITY CONTROLS STANDARD\n"
+        "________________________________________________________\n"
+        "CHAPTER THREE   PAGE 42\n"
+        "This publication is available free of charge from: https://example.org/policy\n"
+        "\n"
+        "POL-9 INCIDENT RESPONSE\n"
+        "Teams must triage critical alerts within 15 minutes."
+    )
+    formatted = _format_reranker_passage(content, {"source": "policy_standard.pdf"})
+
+    assert formatted.startswith("Document: policy standard\n")
+    assert "ENTERPRISE POLICY HANDBOOK" not in formatted
+    assert "CHAPTER THREE" not in formatted
+    assert "https://example.org/policy" not in formatted
+    assert "POL-9 INCIDENT RESPONSE" in formatted
+    assert "Teams must triage critical alerts within 15 minutes." in formatted
+
+
+def test_format_reranker_passage_falls_back_when_chunk_is_header_only():
+    from app.retrieval.chroma_store import _format_reranker_passage
+
+    header_only = (
+        "________________________________________________________\n"
+        "CHAPTER THREE   PAGE 42\n"
+        "This publication is available free of charge from: https://example.org/policy"
+    )
+    formatted = _format_reranker_passage(header_only, {})
+
+    assert formatted == header_only
+
+
+def test_reranker_receives_header_stripped_passage_without_mutating_result(environment):
+    raw_content = (
+        "ENTERPRISE POLICY HANDBOOK    SECURITY CONTROLS STANDARD\n"
+        "________________________________________________________\n"
+        "CHAPTER THREE   PAGE 42\n"
+        "This publication is available free of charge from: https://example.org/policy\n"
+        "\n"
+        "POL-9 INCIDENT RESPONSE\n"
+        "Teams must triage critical alerts within 15 minutes."
+    )
+    reranker = FakeReranker(scores=[3.5])
+    doc = make_document(raw_content)
+    doc["metadata"]["page_number"] = 42
+    store = environment["create_store"](
+        [doc],
+        reranker=reranker,
+    )
+
+    results = store.search(
+        "What does POL-9 Incident Response require?",
+        environment["UserPrincipal"](user_id="alice"),
+    )
+
+    assert len(results) == 1
+    assert len(reranker.received_passages) == 1
+    scored_passage = reranker.received_passages[0]
+    assert "ENTERPRISE POLICY HANDBOOK" not in scored_passage
+    assert "CHAPTER THREE" not in scored_passage
+    assert "https://example.org/policy" not in scored_passage
+    assert "POL-9 INCIDENT RESPONSE" in scored_passage
+    # Stored/returned chunk text and page metadata must remain completely unmodified.
+    assert results[0].content == raw_content
+    assert results[0].metadata["page_number"] == 42
