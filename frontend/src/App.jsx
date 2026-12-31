@@ -178,7 +178,13 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if (active === "library" && authenticated && account) {
+    if (!authenticated || !account) {
+      setDocuments([]);
+      setSelectedDocumentId("");
+      return;
+    }
+
+    if (active === "chat" || active === "extract" || active === "library") {
       refreshDocuments();
     }
   }, [active, authenticated, account, instance]);
@@ -416,7 +422,13 @@ function App() {
 
     try {
       const data = await getDocuments(instance, account);
-      setDocuments(Array.isArray(data.documents) ? data.documents : []);
+      const nextDocuments = Array.isArray(data?.documents) ? data.documents : [];
+      setDocuments(nextDocuments);
+      setSelectedDocumentId((current) =>
+        current && nextDocuments.some((doc) => doc.document_id === current)
+          ? current
+          : ""
+      );
     } catch (error) {
       setDocumentsError(getApiError(error));
     } finally {

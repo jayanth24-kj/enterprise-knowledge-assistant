@@ -413,3 +413,27 @@ def test_document_delete_endpoint_is_registered_in_openapi(
     assert response.status_code == 200
     operation = response.json()["paths"]["/documents/{document_id}"]
     assert "delete" in operation
+
+
+def test_list_documents_exposes_selector_fields_for_authorized_owner(
+    client: TestClient,
+) -> None:
+    upload = client.post(
+        "/documents/upload",
+        headers={"Authorization": "Bearer document-test-token"},
+        files={"file": ("candidate_profile.txt", b"Candidate profile content.", "text/plain")},
+        data={"classification": "internal", "department": "engineering"},
+    )
+    assert upload.status_code == 201
+
+    response = client.get(
+        "/documents",
+        headers={"Authorization": "Bearer document-test-token"},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert isinstance(body["documents"], list)
+    matched = [doc for doc in body["documents"] if doc["source"] == "candidate_profile.txt"]
+    assert len(matched) == 1
+    assert matched[0]["document_id"] == upload.json()["document_id"]
+    assert matched[0]["source"] == "candidate_profile.txt"
