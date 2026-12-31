@@ -44,38 +44,38 @@ flowchart TB
     subgraph Ingestion["Document Ingestion Pipeline"]
         Loader["Validated Loaders (PDF, TXT, MD)"]
         Chunker["Semantic Chunker (1000 / 150 overlap)"]
-        LocalEmb["Local ONNX Embeddings\n(all-MiniLM-L6-v2, 384-dim)"]
+        LocalEmb["Local ONNX Embeddings<br/>(all-MiniLM-L6-v2, 384-dim)"]
     end
 
     subgraph Storage["Persistent Storage"]
-        Chroma["ChromaDB\n(enterprise_documents_minilm_l6_v2)"]
+        Chroma["ChromaDB<br/>(enterprise_documents_minilm_l6_v2)"]
     end
 
     subgraph Retrieval["Authorization-Aware Retrieval"]
         Authz["Fail-Closed Document Authorization"]
-        Hybrid["Hybrid Retrieval\n(Exact NumPy Cosine + IDF Lexical)"]
-        Rerank["Local ONNX Cross-Encoder\n(ms-marco-MiniLM-L6-v2)"]
-        Expand["Authorized Neighbor Expansion /\nCompact Doc Fallback (<=10 chunks)"]
+        Hybrid["Hybrid Retrieval<br/>(Exact NumPy Cosine + IDF Lexical)"]
+        Rerank["Local ONNX Cross-Encoder<br/>(ms-marco-MiniLM-L6-v2)"]
+        Expand["Authorized Neighbor Expansion /<br/>Compact Doc Fallback (10 or fewer chunks)"]
     end
 
     subgraph Workflows["LangGraph Workflows & Tools"]
-        DocWF["Parent Document Workflow\n(ask | extract)"]
-        RagWF["RAG Workflow\n(Grounded Answer / Abstain)"]
-        ExtWF["Extraction Workflow\n(Per-Field / Section-Scoped / Conflicts)"]
-        MCP["FastMCP Server (/mcp)\n(search_authorized_documents,\nextract_structured_fields)"]
+        DocWF["Parent Document Workflow<br/>(ask or extract)"]
+        RagWF["RAG Workflow<br/>(Grounded Answer / Abstain)"]
+        ExtWF["Extraction Workflow<br/>(Per-Field / Section-Scoped / Conflicts)"]
+        MCP["FastMCP Server (/mcp)<br/>(search_authorized_documents,<br/>extract_structured_fields)"]
     end
 
-    LLM["Configurable LLM Provider Chain\n(Primary: NVIDIA; Fallbacks: Groq, Gemini)\nGated by Policy + Consent"]
+    LLM["Configurable LLM Provider Chain<br/>(Primary: NVIDIA; Fallbacks: Groq, Gemini)<br/>Gated by Policy + Consent"]
 
-    User -->|MSAL Login| Entra
-    User -->|HTTPS + Bearer Token| API
-    API -->|Validate JWT| Entra
+    User -->|"MSAL Login"| Entra
+    User -->|"HTTPS + Bearer Token"| API
+    API -->|"Validate JWT"| Entra
 
-    API -->|POST /documents/upload| Loader
+    API -->|"POST /documents/upload"| Loader
     Loader --> Chunker --> LocalEmb --> Chroma
 
-    API -->|POST /retrieval/search, /ask, /extract| DocWF
-    API -->|/mcp| MCP
+    API -->|"POST /retrieval/search, /ask, /extract"| DocWF
+    API -->|"/mcp"| MCP
     MCP --> Authz
 
     DocWF --> RagWF
@@ -88,8 +88,8 @@ flowchart TB
     Expand --> RagWF
     Expand --> ExtWF
 
-    RagWF -->|If LLM_EXTERNAL_DATA_ENABLED| LLM
-    ExtWF -->|Only with Policy + Request Consent| LLM
+    RagWF -->|"If LLM_EXTERNAL_DATA_ENABLED"| LLM
+    ExtWF -->|"Only with Policy + Request Consent"| LLM
 ```
 
 ---
@@ -129,17 +129,17 @@ Implemented in `app/ingestion/loader.py`, `app/ingestion/chunker.py`, `app/inges
 Implemented in `app/workflows/document_workflow.py`, `app/workflows/rag_workflow.py`, and `app/services/rag_service.py`:
 
 ```mermaid
-flowchart LR
-    Q["User Query\n(optional document_id)"] --> V["validate_query"]
-    V --> R["retrieve_authorized_documents\n(LangChain tool wrapper)"]
-    R -->|Hits found & exhaustive query| E["expand_authorized_neighbors\n(contiguous authorized chunks)"]
-    R -->|No hits & compact doc <=10 chunks| C["get_authorized_document_chunks"]
-    R -->|No evidence| A["abstain_without_evidence\n(status: insufficient_evidence)"]
-    E --> G["prepare_grounded_answer\n(LLM with [S1]..[Sn] citations)"]
+flowchart TD
+    Q["User Query<br/>(optional document_id)"] --> V["validate_query"]
+    V --> R["retrieve_authorized_documents<br/>(LangChain tool wrapper)"]
+    R -->|"Hits found and exhaustive query"| E["expand_authorized_neighbors<br/>(contiguous authorized chunks)"]
+    R -->|"No hits and compact doc (10 or fewer chunks)"| C["get_authorized_document_chunks"]
+    R -->|"No evidence"| A["abstain_without_evidence<br/>(status: insufficient_evidence)"]
+    E --> G["prepare_grounded_answer<br/>(LLM with S1..Sn citations)"]
     C --> G
-    R -->|Normal hits| G
-    G -->|Model emits [[INSUFFICIENT_EVIDENCE]]| A
-    G -->|Grounded answer| O["status: answered\nanswer + sources + page_number"]
+    R -->|"Normal hits"| G
+    G -->|"Insufficient evidence marker"| A
+    G -->|"Grounded answer"| O["status: answered<br/>answer + sources + page_number"]
 ```
 
 - **Strict Evidence Grounding**: Source IDs (`[S1]`, `[S2]`, …), document IDs, filenames, chunk IDs, and PDF page numbers are injected by `generate_grounded_answer`—the model cannot invent source metadata.
