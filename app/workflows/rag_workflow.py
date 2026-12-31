@@ -5,6 +5,7 @@ from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
+from app.core.text_normalization import is_exhaustive_query
 from app.retrieval.chroma_store import RetrievedChunk
 from app.services.rag_service import INSUFFICIENT_EVIDENCE_MARKER
 from app.tools.langchain_tools import create_document_tools
@@ -54,6 +55,16 @@ def execute_rag_workflow(
                 "top_k": state["top_k"],
             }
         )
+        if (
+            chunks
+            and is_exhaustive_query(state["query"])
+            and callable(getattr(retrieval_service, "expand_authorized_neighbors", None))
+        ):
+            chunks = retrieval_service.expand_authorized_neighbors(
+                state["query"],
+                chunks,
+                state["principal"],
+            )
         return {"chunks": chunks}
 
     def route_on_evidence(state: RAGWorkflowState) -> str:

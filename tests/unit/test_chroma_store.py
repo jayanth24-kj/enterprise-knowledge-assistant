@@ -1044,3 +1044,178 @@ def test_exact_hybrid_diagnostics_reflect_full_authorized_pool(tmp_path, caplog)
     assert "below_threshold=59" in caplog.text
     assert "accepted=1" in caplog.text
     assert "mode=exact_hybrid" in caplog.text
+
+
+def test_identifier_heading_anchor_and_continuation_expansion_across_chunks(tmp_path):
+    """Generic compound-ID section outranks summary refs and expands consecutive list chunks."""
+    dim = 4
+
+    class FlatEmbeddings:
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [1.0, 0.0, 0.0, 0.0]
+
+    class TableBiasReranker:
+        def score(self, _query, passages):
+            out = []
+            for p in passages:
+                if "REQ-9(5)" in p:
+                    out.append(-0.5)
+                elif "REQ-9 ACCESS GOVERNANCE" in p:
+                    out.append(-2.0)
+                else:
+                    out.append(-4.5)
+            return out
+
+    vector_store = ChromaVectorStore(
+        embedding_provider=FlatEmbeddings(),
+        settings=make_settings(
+            tmp_path,
+            embedding_dimension=dim,
+            local_reranker_score_threshold=-5.0,
+        ),
+        reranker=TableBiasReranker(),
+    )
+
+    def paged_chunk(chunk_id, page, idx, content, owner="alice"):
+        ch = make_chunk(chunk_id=chunk_id, document_id="doc-gov", owner_id=owner, content=content)
+        ch.metadata["page_number"] = page
+        ch.metadata["chunk_index"] = idx
+        return ch
+
+    chunks = [
+        paged_chunk(f"noise-{i}", 10 + (i // 4), i % 4, f"Routine handbook paragraph {i}.")
+        for i in range(52)
+    ]
+    chunks.extend([
+        paged_chunk(
+            "summary-table",
+            99,
+            0,
+            "REQ-9(5) AUTOMATED REVIEW\nREQ-9(6) PRIVILEGED ACCESS\nREQ-9(7) REPORTING",
+        ),
+        paged_chunk(
+            "req9-part1",
+            12,
+            0,
+            "REQ-9 ACCESS GOVERNANCE\nControl:\n"
+            "a. Define allowed account types;\n"
+            "b. Assign owners;\n"
+            "c. Enforce prerequisites;\n"
+            "d. Specify:\n"
+            "1. Authorized users;\n"
+            "2. Role membership;",
+        ),
+        paged_chunk(
+            "req9-part2",
+            12,
+            1,
+            "3. Privileges for each account;\n"
+            "e. Require approval;\n"
+            "f. Manage lifecycle;\n"
+            "g. Monitor usage;\n"
+            "h. Notify owners:\n"
+            "1. Unused accounts;\n"
+            "2. Transfers;",
+        ),
+        paged_chunk(
+            "req9-part3",
+            12,
+            2,
+            "i. Authorize access:\n"
+            "1. Valid authorization;\n"
+            "2. Intended usage;\n"
+            "j. Review compliance;\n"
+            "k. Rotate shared credentials;\n"
+            "l. Align with offboarding.\n"
+            "Discussion: Background commentary starts here.",
+        ),
+        paged_chunk(
+            "req9-discussion",
+            12,
+            3,
+            "Additional background commentary that should not expand past Discussion.",
+        ),
+    ])
+    vector_store.add_chunks(chunks)
+
+    query = (
+        "List every requirement from REQ-9 (Access Governance), including all "
+        "lettered requirements and their numbered sub-requirements, in order. "
+        "Do not omit any requirement."
+    )
+    principal = UserPrincipal(user_id="alice")
+    initial = vector_store.search(query, principal, top_k=5)
+    assert initial[0].metadata["chunk_id"] == "req9-part1"
+    assert initial[0].score_type == "reranker_logit"
+    assert initial[0].relevance_score == pytest.approx(-2.0)
+    assert 0.0 <= initial[0].cosine_similarity <= 1.0
+
+    expanded = vector_store.expand_authorized_neighbors(query, initial, principal)
+    ids = [c.metadata["chunk_id"] for c in expanded]
+    assert ids[:3] == ["req9-part1", "req9-part2", "req9-part3"]
+    assert "req9-discussion" not in ids
+    assert expanded[1].score_type == "context_continuation"
+    assert expanded[1].cosine_similarity is None
+
+
+def test_continuation_expansion_crosses_page_boundary_and_blocks_unauthorized(tmp_path):
+    """Cross-page list continuation preserves pages and never includes unauthorized chunks."""
+    dim = 4
+
+    class FlatEmbeddings:
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [1.0, 0.0, 0.0, 0.0]
+
+    vector_store = ChromaVectorStore(
+        embedding_provider=FlatEmbeddings(),
+        settings=make_settings(tmp_path, embedding_dimension=dim, relevance_threshold=0.50),
+    )
+
+    def mk(cid, page, idx, content, owner="alice"):
+        ch = make_chunk(
+            chunk_id=cid,
+            document_id="doc-mp",
+            owner_id=owner,
+            roles=(),
+            content=content,
+        )
+        ch.metadata["page_number"] = page
+        ch.metadata["chunk_index"] = idx
+        return ch
+
+    p1 = mk("p1-c0", 1, 0, "SOP-4 DEPLOYMENT STEPS\na. Build artifact;\nb. Run tests;")
+    p2 = mk("p2-c0", 2, 0, "c. Stage release;\nd. Verify health checks.")
+    p2_secret = mk("p2-c1", 2, 1, "e. Secret restricted step for Bob only.", owner="bob")
+    vector_store.add_chunks([p1, p2, p2_secret])
+
+    alice = UserPrincipal(user_id="alice")
+    anchor_results = vector_store.search("List all steps from SOP-4", alice, top_k=2)
+    anchor = next(c for c in anchor_results if c.metadata["chunk_id"] == "p1-c0")
+    assert anchor.score_type == "cosine"
+    assert anchor.cosine_similarity == pytest.approx(anchor.relevance_score)
+
+    expanded = vector_store.expand_authorized_neighbors(
+        "List all steps from SOP-4 in order.",
+        [anchor],
+        alice,
+    )
+    assert [c.metadata["chunk_id"] for c in expanded] == ["p1-c0", "p2-c0"]
+    assert [c.metadata["page_number"] for c in expanded] == [1, 2]
+    assert all("Secret restricted" not in c.content for c in expanded)
+
+
+def test_ordinary_short_question_is_not_flagged_exhaustive():
+    from app.core.text_normalization import is_exhaustive_query
+
+    assert is_exhaustive_query("What is the retention period?") is False
+    assert is_exhaustive_query("Where is the recovery region?") is False
+    assert is_exhaustive_query("What is the Wi-Fi password?") is False
+    assert is_exhaustive_query(
+        "List every requirement from REQ-9, including numbered sub-requirements, in order."
+    ) is True

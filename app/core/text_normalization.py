@@ -11,6 +11,53 @@ STOPWORDS = frozenset({
     "shall", "should", "may", "might", "must", "has", "have", "had",
 })
 
+# Generic instruction words ignored during lexical scoring so verbose prompts
+# do not drown out document-specific subject terms and identifiers.
+INSTRUCTION_STOPWORDS = frozenset({
+    "list", "every", "all", "each", "include", "including", "order",
+    "omit", "omitting", "complete", "entire", "full", "verbatim", "exact",
+    "enumerate", "provide", "please", "show", "tell", "give", "return",
+    "extract", "sub", "lettered", "numbered", "their", "any", "into",
+})
+
+# Compound alphanumeric identifiers containing both letter(s) and digit(s),
+# e.g., AC-2, REQ-14, ERR-7741, ZX-904, SEC-4.1, v2.1, HR-102.
+_COMPOUND_IDENTIFIER = re.compile(
+    r"(?<![A-Za-z0-9])(?=[A-Za-z0-9.-]*[A-Za-z])(?=[A-Za-z0-9.-]*\d)"
+    r"[A-Za-z]{1,10}[-.]?\d+(?:\.\d+)*(?![A-Za-z0-9(])"
+)
+
+_EXHAUSTIVE_PATTERNS = (
+    re.compile(
+        r"\b(?:list|enumerate|show|give|provide|include|return|extract|state|summarize)\s+"
+        r"(?:all|every|each|the\s+complete|the\s+full|the\s+entire)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:all|every)\b.{0,45}\b(?:requirements?|items?|steps?|clauses?|sections?|"
+        r"rules?|provisions?|criteria|sub-?requirements?|sub-?items?|obligations?|"
+        r"conditions?|controls?|components?|elements?|points?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:in\s+order|do\s+not\s+omit|without\s+omitting|complete\s+list|"
+        r"full\s+list|entire\s+section|lettered\s+\w+|numbered\s+sub-?\w+)\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+def extract_identifiers(text: str) -> set[str]:
+    """Extract standalone compound alphanumeric identifiers (lowercased)."""
+    return {match.group(0).casefold() for match in _COMPOUND_IDENTIFIER.finditer(text)}
+
+
+def is_exhaustive_query(query: str) -> bool:
+    """Return True when a query asks for a complete list or full ordered section."""
+    if not isinstance(query, str) or not query.strip():
+        return False
+    return any(pattern.search(query) for pattern in _EXHAUSTIVE_PATTERNS)
+
 # Suffix rules for common English derivational morphology (domain-agnostic).
 _DERIVATIONAL_RULES = (
     ("tention", "tain", 8),

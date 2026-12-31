@@ -43,6 +43,8 @@ class RetrievedResult(BaseModel):
     chunk_id: str | None = None
     page_number: int | None = None
     relevance_score: float
+    cosine_similarity: float | None = None
+    score_type: str = "cosine"
 
 
 class AskRequest(BaseModel):
@@ -65,6 +67,8 @@ class AnswerSource(BaseModel):
     chunk_id: str | None = None
     page_number: int | None = None
     relevance_score: float
+    cosine_similarity: float | None = None
+    score_type: str = "cosine"
 
 
 class AskResponse(BaseModel):
@@ -174,6 +178,8 @@ def serialize_result(chunk: RetrievedChunk) -> RetrievedResult:
         chunk_id=metadata.get("chunk_id"),
         page_number=page_number,
         relevance_score=chunk.relevance_score,
+        cosine_similarity=getattr(chunk, "cosine_similarity", None),
+        score_type=getattr(chunk, "score_type", "cosine"),
     )
 
 

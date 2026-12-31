@@ -79,6 +79,8 @@ def generate_grounded_answer(
                 else None
             ),
             "relevance_score": chunk.relevance_score,
+            "cosine_similarity": getattr(chunk, "cosine_similarity", None),
+            "score_type": getattr(chunk, "score_type", "cosine"),
         }
 
         sources.append(source)
@@ -109,7 +111,12 @@ def generate_grounded_answer(
                 "procedures. Cite every factual claim using the exact source "
                 "identifiers supplied, formatted like [S1]. Never invent a "
                 "source identifier. Be concise and distinguish explicit "
-                "document statements from reasonable uncertainty."
+                "document statements from reasonable uncertainty. "
+                "When asked to list requirements, steps, or items from a "
+                "section, include every supported item and nested sub-item "
+                "in the exact order presented across the passages without "
+                "omitting any, and do not add items from unrelated sections "
+                "or outside knowledge."
             ),
         ),
         (

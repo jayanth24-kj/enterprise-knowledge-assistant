@@ -268,3 +268,88 @@ def test_consecutive_workflows_keep_user_state_isolated(chunk):
         5,
     )
     second_generator.assert_not_called()
+
+
+def test_exhaustive_query_expands_authorized_neighbors(principal, chunk):
+    retrieval = Mock()
+    expanded_chunk = RetrievedChunk(
+        content="b. Continued requirement item.",
+        metadata=dict(chunk.metadata, chunk_id="chunk-2", chunk_index=1),
+        distance=1.0,
+        relevance_score=0.0,
+        cosine_similarity=None,
+        score_type="context_continuation",
+    )
+    retrieval.search.return_value = [chunk]
+    retrieval.expand_authorized_neighbors.return_value = [chunk, expanded_chunk]
+
+    answer_generator = Mock(return_value=("a. First. b. Second. [S1] [S2]", [{"source_id": "S1"}]))
+    query = "List every requirement from POL-1, in order. Do not omit any requirement."
+    result = execute_rag_workflow(
+        query,
+        principal,
+        5,
+        retrieval,
+        object(),
+        Mock(return_value=object()),
+        answer_generator,
+    )
+
+    assert result["status"] == "answered"
+    retrieval.expand_authorized_neighbors.assert_called_once_with(query, [chunk], principal)
+    assert len(answer_generator.call_args[0][1]) == 2
+
+
+def test_ordinary_and_unanswerable_queries_skip_neighbor_expansion(principal, chunk):
+    retrieval = Mock()
+    retrieval.search.return_value = [chunk]
+    execute_rag_workflow(
+        "What is the retention period?",
+        principal,
+        5,
+        retrieval,
+        object(),
+        Mock(return_value=object()),
+        Mock(return_value=("7 years [S1]", [{"source_id": "S1"}])),
+    )
+    retrieval.expand_authorized_neighbors.assert_not_called()
+
+    empty_retrieval = Mock()
+    empty_retrieval.search.return_value = []
+    result = execute_rag_workflow(
+        "List every requirement from UNKNOWN-99, in order.",
+        principal,
+        5,
+        empty_retrieval,
+        object(),
+        Mock(),
+        Mock(),
+    )
+    assert result["status"] == "insufficient_evidence"
+    empty_retrieval.expand_authorized_neighbors.assert_not_called()
+
+
+def test_generate_grounded_answer_exposes_score_type_and_cosine_similarity():
+    from app.services.rag_service import generate_grounded_answer
+
+    ch = RetrievedChunk(
+        content="Retention is 7 years.",
+        metadata={
+            "document_id": "doc-1",
+            "source": "policy.pdf",
+            "file_type": "pdf",
+            "chunk_id": "chunk-1",
+            "page_number": 7,
+        },
+        distance=0.55,
+        relevance_score=-1.25,
+        cosine_similarity=0.45,
+        score_type="reranker_logit",
+    )
+    model = Mock()
+    model.invoke.return_value = Mock(content="7 years [S1]")
+    _answer, sources = generate_grounded_answer("Retention?", [ch], model)
+
+    assert sources[0]["relevance_score"] == -1.25
+    assert sources[0]["cosine_similarity"] == 0.45
+    assert sources[0]["score_type"] == "reranker_logit"

@@ -3,6 +3,7 @@
 import hashlib
 import logging
 import math
+import re
 from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
@@ -16,7 +17,11 @@ import numpy as np
 from chromadb.config import Settings as ChromaSettings
 
 from app.core.config import Settings, get_settings
-from app.core.text_normalization import content_stems
+from app.core.text_normalization import (
+    INSTRUCTION_STOPWORDS,
+    content_stems,
+    extract_identifiers,
+)
 from app.embeddings.nvidia import EmbeddingError
 from app.ingestion.chunker import DocumentChunk
 from app.retrieval.local_reranker import LocalONNXReranker, RerankerError
@@ -39,8 +44,106 @@ class VectorStoreError(RuntimeError):
     """Raised when vector storage or retrieval cannot be completed."""
 
 
+_LIST_MARKER_LINE = re.compile(
+    r"^\s*(?:[a-z]\.|[0-9]{1,2}\.|\([a-z0-9]{1,3}\)|[-*\u2022])\s+\S",
+    re.IGNORECASE,
+)
+_SECTION_END_LINE = re.compile(
+    r"^\s*(?:discussion|related\s+controls?|references?|appendix|"
+    r"control\s+enhancements?|notes?\s*:)\s*:?",
+    re.IGNORECASE,
+)
+_HEADING_ID_LINE = re.compile(
+    r"^\s*([A-Za-z]{1,10}[-.]?\d+(?:\.\d+)*)(?![A-Za-z0-9(])\s+([A-Z][A-Za-z0-9\s,&/'()-]{2,80})\s*$"
+)
+
+
 def _retrieval_stems(text: str) -> set[str]:
-    return set(content_stems(text))
+    return set(content_stems(text, extra_stopwords=INSTRUCTION_STOPWORDS))
+
+
+def _contains_standalone_identifier(text: str, identifier: str) -> bool:
+    pattern = re.compile(
+        rf"(?<![A-Za-z0-9]){re.escape(identifier)}(?![A-Za-z0-9(])",
+        re.IGNORECASE,
+    )
+    return bool(pattern.search(text))
+
+
+def _has_identifier_heading(
+    doc: str,
+    query_identifiers: set[str],
+    query_stems: set[str],
+) -> bool:
+    """Return True if doc contains a heading line starting with a query identifier."""
+    if not query_identifiers:
+        return False
+    for line in doc.splitlines():
+        match = _HEADING_ID_LINE.match(line)
+        if not match:
+            continue
+        heading_id = match.group(1).casefold()
+        if heading_id not in query_identifiers:
+            continue
+        if not query_stems:
+            return True
+        heading_stems = _retrieval_stems(match.group(2))
+        if heading_stems & query_stems:
+            return True
+    return False
+
+
+def _has_section_end_after_list(text: str) -> bool:
+    """Return True when a section terminator appears after list content."""
+    saw_list = False
+    for line in text.splitlines():
+        if _LIST_MARKER_LINE.match(line):
+            saw_list = True
+        elif saw_list and _SECTION_END_LINE.match(line):
+            return True
+    return False
+
+
+def _starts_new_section(text: str, anchor_identifiers: set[str]) -> bool:
+    """Return True if text begins with a different titled section or terminator."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return True
+    first = lines[0]
+    if _SECTION_END_LINE.match(first):
+        return True
+    match = _HEADING_ID_LINE.match(first)
+    if match:
+        found_id = match.group(1).casefold()
+        if anchor_identifiers and found_id not in anchor_identifiers:
+            return True
+    return False
+
+
+def _looks_like_continuation(
+    prev_text: str,
+    next_text: str,
+    anchor_identifiers: set[str],
+) -> bool:
+    """Heuristic check for whether next_text continues a list/section from prev_text."""
+    if _has_section_end_after_list(prev_text):
+        return False
+    if _starts_new_section(next_text, anchor_identifiers):
+        return False
+
+    next_has_list = any(_LIST_MARKER_LINE.match(line) for line in next_text.splitlines())
+    if next_has_list:
+        return True
+
+    stripped_prev = prev_text.rstrip()
+    if stripped_prev and stripped_prev[-1] in ";,:":
+        return True
+
+    stripped_next = next_text.lstrip()
+    if stripped_next and stripped_next[0].islower():
+        return True
+
+    return False
 
 
 def _validate_stored_vector(
@@ -100,12 +203,13 @@ def _select_hybrid_indices(
     dense_limit: int,
     lexical_limit: int,
 ) -> list[int]:
-    """Combine exact dense cosine ranking with IDF-weighted lexical recall."""
+    """Combine exact dense cosine ranking with IDF-weighted lexical and heading recall."""
     dense_order = np.argsort(-similarities)
     dense_top = [int(index) for index in dense_order[:dense_limit]]
 
     query_stems = _retrieval_stems(query)
-    if not query_stems or lexical_limit <= 0:
+    query_identifiers = extract_identifiers(query)
+    if (not query_stems and not query_identifiers) or lexical_limit <= 0:
         return dense_top
 
     doc_stems = [_retrieval_stems(doc) for doc in documents]
@@ -114,16 +218,29 @@ def _select_hybrid_indices(
         for stem in query_stems & stems:
             doc_freq[stem] += 1
 
+    id_freq: Counter[str] = Counter()
+    if query_identifiers:
+        for doc in documents:
+            for ident in query_identifiers:
+                if _contains_standalone_identifier(doc, ident):
+                    id_freq[ident] += 1
+
     total_docs = len(documents)
     lexical_scored: list[tuple[float, float, int]] = []
-    for index, stems in enumerate(doc_stems):
+    for index, (doc, stems) in enumerate(zip(documents, doc_stems, strict=True)):
         overlap = query_stems & stems
-        if not overlap:
-            continue
         score = sum(
             math.log((total_docs + 1.0) / (doc_freq[stem] + 1.0)) + 1.0
             for stem in overlap
         )
+        if query_identifiers:
+            for ident in query_identifiers:
+                if _contains_standalone_identifier(doc, ident):
+                    score += math.log((total_docs + 1.0) / (id_freq[ident] + 1.0)) + 2.0
+            if _has_identifier_heading(doc, query_identifiers, query_stems):
+                score += 6.0
+        if score <= 0.0:
+            continue
         lexical_scored.append((score, float(similarities[index]), index))
 
     lexical_scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
@@ -144,6 +261,8 @@ class RetrievedChunk:
     metadata: dict
     distance: float
     relevance_score: float
+    cosine_similarity: float | None = None
+    score_type: str = "cosine"
 
 
 class ChromaVectorStore:
@@ -690,6 +809,8 @@ class ChromaVectorStore:
                                     metadata=_sanitize_metadata(valid_metas[idx]),
                                     distance=float(1.0 - sim),
                                     relevance_score=score,
+                                    cosine_similarity=score,
+                                    score_type="cosine",
                                 )
                             )
                         if self.reranker is None:
@@ -773,6 +894,8 @@ class ChromaVectorStore:
                             metadata=_sanitize_metadata(metadata),
                             distance=float(distance),
                             relevance_score=score,
+                            cosine_similarity=score,
+                            score_type="cosine",
                         )
                     )
 
@@ -791,6 +914,8 @@ class ChromaVectorStore:
 
                     raw_scores = []
                     ranked = []
+                    query_identifiers = extract_identifiers(query.strip())
+                    query_stems = _retrieval_stems(query.strip())
                     for chunk, reranker_score in zip(
                         authorized,
                         reranker_scores,
@@ -806,25 +931,45 @@ class ChromaVectorStore:
                         score = float(reranker_score)
                         raw_scores.append(score)
                         if score >= self.settings.local_reranker_score_threshold:
+                            heading_match = (
+                                1
+                                if _has_identifier_heading(
+                                    chunk.content,
+                                    query_identifiers,
+                                    query_stems,
+                                )
+                                else 0
+                            )
+                            cosine_sim = max(0.0, min(1.0, 1.0 - chunk.distance))
                             ranked.append(
-                                (score, replace(chunk, relevance_score=score))
+                                (
+                                    heading_match,
+                                    score,
+                                    replace(
+                                        chunk,
+                                        relevance_score=score,
+                                        cosine_similarity=cosine_sim,
+                                        score_type="reranker_logit",
+                                    ),
+                                )
                             )
 
-                    ranked.sort(key=lambda item: item[0], reverse=True)
+                    ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
                     below_threshold_count = authorized_count - len(ranked)
-                    authorized = [chunk for _, chunk in ranked]
+                    authorized = [chunk for _, _, chunk in ranked]
 
                     logging.getLogger(__name__).info(
                         "RAG reranker diagnostics: authorized=%d accepted=%d "
                         "raw_min=%.4f raw_max=%.4f raw_negative=%d "
-                        "accepted_best=%s threshold=%.4f",
+                        "accepted_best=%s threshold=%.4f heading_matches=%d",
                         authorized_count,
                         len(authorized),
                         min(raw_scores),
                         max(raw_scores),
                         sum(score < 0 for score in raw_scores),
-                        f"{ranked[0][0]:.4f}" if ranked else "none",
+                        f"{ranked[0][1]:.4f}" if ranked else "none",
                         self.settings.local_reranker_score_threshold,
+                        sum(item[0] for item in ranked),
                     )
                 except RerankerError as exc:
                     logging.getLogger(__name__).warning(
@@ -837,7 +982,12 @@ class ChromaVectorStore:
                         score = max(0.0, min(1.0, 1.0 - chunk.distance))
                         if score >= self.settings.relevance_threshold:
                             cosine_fallback.append(
-                                replace(chunk, relevance_score=score)
+                                replace(
+                                    chunk,
+                                    relevance_score=score,
+                                    cosine_similarity=score,
+                                    score_type="cosine",
+                                )
                             )
                     cosine_fallback.sort(
                         key=lambda chunk: chunk.relevance_score,
@@ -873,6 +1023,161 @@ class ChromaVectorStore:
             raise
         except Exception as exc:
             raise VectorStoreError("Unable to complete vector search.") from exc
+
+    def expand_authorized_neighbors(
+        self,
+        query: str,
+        chunks: list[RetrievedChunk],
+        principal: UserPrincipal,
+        *,
+        max_expansion: int = 6,
+        max_total: int = 10,
+    ) -> list[RetrievedChunk]:
+        """Expand top anchor chunk with authorized contiguous continuation chunks."""
+        if (
+            not chunks
+            or not isinstance(principal, UserPrincipal)
+            or not principal.is_authenticated
+            or not callable(getattr(self.collection, "get", None))
+        ):
+            return chunks
+
+        anchor = chunks[0]
+        anchor_meta = anchor.metadata
+        doc_id = anchor_meta.get("document_id")
+        anchor_index = anchor_meta.get("chunk_index")
+        anchor_page = anchor_meta.get("page_number")
+
+        if (
+            not isinstance(doc_id, str)
+            or not doc_id.strip()
+            or isinstance(anchor_index, bool)
+            or not isinstance(anchor_index, int)
+            or anchor_index < 0
+        ):
+            return chunks
+
+        permitted_conditions = [
+            {"owner_id": {"$eq": principal.user_id}},
+            {"classification": {"$eq": "public"}},
+        ]
+        permitted_conditions.extend(
+            {
+                (
+                    "allowed_role_"
+                    + hashlib.sha256(role.strip().lower().encode("utf-8")).hexdigest()[:24]
+                ): {"$eq": True}
+            }
+            for role in principal.roles
+            if isinstance(role, str) and role.strip()
+        )
+
+        conditions: list[dict] = [
+            {"document_id": {"$eq": doc_id}},
+            {"access_policy_configured": {"$eq": True}},
+            {"$or": permitted_conditions},
+        ]
+        has_page = not isinstance(anchor_page, bool) and isinstance(anchor_page, int)
+        if has_page:
+            conditions.append(
+                {"page_number": {"$in": [anchor_page, anchor_page + 1, anchor_page + 2]}}
+            )
+
+        raw = self.collection.get(
+            where={"$and": conditions},
+            include=["documents", "metadatas"],
+        )
+        raw_ids = raw.get("ids") or []
+        raw_docs = raw.get("documents") or []
+        raw_metas = raw.get("metadatas") or []
+
+        neighbors: dict[tuple[int | None, int], tuple[str, dict]] = {}
+        for record_id, content, metadata in zip(raw_ids, raw_docs, raw_metas, strict=True):
+            if (
+                not isinstance(record_id, str)
+                or not isinstance(content, str)
+                or not isinstance(metadata, dict)
+                or metadata.get("document_id") != doc_id
+                or metadata.get("chunk_id") != record_id
+            ):
+                continue
+            if not authorize_document(metadata, principal).allowed:
+                continue
+            c_idx = metadata.get("chunk_index")
+            c_page = metadata.get("page_number")
+            if isinstance(c_idx, bool) or not isinstance(c_idx, int) or c_idx < 0:
+                continue
+            page_key = (
+                c_page
+                if (not isinstance(c_page, bool) and isinstance(c_page, int) and c_page >= 1)
+                else None
+            )
+            neighbors[(page_key, c_idx)] = (content, _sanitize_metadata(metadata))
+
+        anchor_identifiers = extract_identifiers(query)
+        existing_by_id = {
+            ch.metadata.get("chunk_id"): ch
+            for ch in chunks
+            if isinstance(ch.metadata.get("chunk_id"), str)
+        }
+        contiguous: list[RetrievedChunk] = [anchor]
+        seen_ids = {anchor_meta.get("chunk_id")}
+        curr_page = anchor_page if has_page else None
+        curr_index = anchor_index
+        curr_text = anchor.content
+        added_count = 0
+
+        while added_count < max_expansion and len(contiguous) < max_total:
+            next_key = None
+            if (curr_page, curr_index + 1) in neighbors:
+                next_key = (curr_page, curr_index + 1)
+            elif curr_page is not None and (curr_page + 1, 0) in neighbors:
+                next_key = (curr_page + 1, 0)
+
+            if next_key is None:
+                break
+
+            next_text, next_meta = neighbors[next_key]
+            next_id = next_meta.get("chunk_id")
+            if not _looks_like_continuation(curr_text, next_text, anchor_identifiers):
+                break
+
+            if next_id in existing_by_id:
+                contiguous.append(existing_by_id[next_id])
+            else:
+                contiguous.append(
+                    RetrievedChunk(
+                        content=next_text,
+                        metadata=next_meta,
+                        distance=1.0,
+                        relevance_score=0.0,
+                        cosine_similarity=None,
+                        score_type="context_continuation",
+                    )
+                )
+                added_count += 1
+            seen_ids.add(next_id)
+            curr_page, curr_index = next_key
+            curr_text = next_text
+
+        remaining = [
+            ch
+            for ch in chunks
+            if ch.metadata.get("chunk_id") not in seen_ids
+        ]
+        expanded = [*contiguous, *remaining][:max_total]
+
+        if added_count:
+            logging.getLogger(__name__).info(
+                "RAG context continuation expansion: anchor_page=%s anchor_index=%d "
+                "added_neighbors=%d total_chunks=%d",
+                anchor_page,
+                anchor_index,
+                added_count,
+                len(expanded),
+            )
+
+        return expanded
 
     def list_documents(self, principal) -> list[dict]:
         """Return only documents whose every chunk is authorized."""

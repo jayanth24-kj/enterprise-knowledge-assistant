@@ -888,17 +888,40 @@ function App() {
                               <span>
                                 {result.file_type?.toUpperCase() || "DOCUMENT"}
                                 {result.page_number
-                                  ? ` Â· PAGE ${result.page_number}`
+                                  ? ` · PAGE ${result.page_number}`
                                   : ""}
                               </span>
                             </div>
                             <div className="source-relevance">
-                              <span>EMBEDDING SIMILARITY</span>
-                              <strong>
-                                {typeof result.relevance_score === "number"
-                                  ? `${(result.relevance_score * 100).toFixed(1)}%`
-                                  : "—"}
-                              </strong>
+                              {result.score_type === "reranker_logit" ? (
+                                <>
+                                  <span>RERANKER SCORE</span>
+                                  <strong>
+                                    {typeof result.relevance_score === "number"
+                                      ? result.relevance_score.toFixed(2)
+                                      : "—"}
+                                  </strong>
+                                  {typeof result.cosine_similarity === "number" && (
+                                    <span>
+                                      SIM {(result.cosine_similarity * 100).toFixed(1)}%
+                                    </span>
+                                  )}
+                                </>
+                              ) : result.score_type === "context_continuation" ? (
+                                <>
+                                  <span>CONTINUATION</span>
+                                  <strong>Adjacent</strong>
+                                </>
+                              ) : (
+                                <>
+                                  <span>EMBEDDING SIMILARITY</span>
+                                  <strong>
+                                    {typeof result.relevance_score === "number"
+                                      ? `${(result.relevance_score * 100).toFixed(1)}%`
+                                      : "—"}
+                                  </strong>
+                                </>
+                              )}
                             </div>
                           </div>
 
