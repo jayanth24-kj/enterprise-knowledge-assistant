@@ -1349,6 +1349,22 @@ select:focus-visible {
   line-height: 1.6;
 }
 
+.extraction-consent {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin: 0 0 18px;
+  color: #b9aeb9;
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.extraction-consent input {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  accent-color: #a65ad1;
+}
+
 .extraction-result-list {
   display: grid;
   gap: 0;

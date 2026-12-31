@@ -1,6 +1,7 @@
 """Evidence-validated LLM interpretation for structured field extraction."""
 
 import json
+import logging
 import re
 from datetime import date, datetime
 from typing import Any
@@ -10,6 +11,8 @@ from langchain_core.messages import HumanMessage, SystemMessage
 
 from app.schemas.extraction import ExtractionField
 from app.services.structured_extraction import _PATTERNS
+
+logger = logging.getLogger(__name__)
 
 _ISO_DATE_PATTERN = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 _DATE_FORMATS = (
@@ -170,8 +173,10 @@ def _validate_typed_value(value_type: str, value: str) -> bool:
     if value_type == "currency" and value and category(value[0]) == "Sc":
         return bool(
             re.fullmatch(
-                rf"{re.escape(value[0])}\s?\d+(?:,\d{{3}})*(?:\.\d{{1,2}})?",
+                rf"{re.escape(value[0])}\s?\d+(?:,\d{{3}})*(?:\.\d{{1,2}})?"
+                r"(?:\s+(?:thousand|million|billion|trillion))?",
                 value,
+                re.IGNORECASE,
             )
         )
     if value_type == "number" and re.search(
@@ -355,7 +360,12 @@ def extract_field_with_llm(
     for candidate in candidates:
         try:
             validated.extend(_validate_candidate(field, candidate, chunks, chunk_by_index))
-        except ExtractionModelError:
+        except ExtractionModelError as exc:
+            logger.debug(
+                "Rejected extraction model candidate | field=%s | reason=%s",
+                field.name,
+                str(exc),
+            )
             continue
 
     return validated

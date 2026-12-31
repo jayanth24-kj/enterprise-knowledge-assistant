@@ -1,6 +1,7 @@
 ﻿"""Shared authorized document operations used by LangGraph and MCP."""
 
 import logging
+import re
 
 from app.schemas.extraction import ExtractionField, ExtractionRequest
 from app.services.llm_extraction import ExtractionModelError, extract_field_with_llm
@@ -9,23 +10,51 @@ from app.services.structured_extraction import extract_structured_fields
 logger = logging.getLogger(__name__)
 
 
-def build_retrieval_query(field: ExtractionField) -> str:
-    """Build a focused retrieval query for one requested field."""
-    terms = []
-    seen = set()
+def _normalize_term(value: str) -> str:
+    """Normalize identifiers (snake_case/kebab-case) and whitespace for search."""
+    spaced = re.sub(r"[_-]+", " ", value)
+    return " ".join(spaced.split())
+
+
+def build_retrieval_query(
+    field: ExtractionField,
+    context: str | None = None,
+) -> str:
+    """Build a focused, deduplicated retrieval query for one requested field."""
+    raw_terms: list[str] = []
+    seen: set[str] = set()
 
     for candidate in (field.name, field.description, *field.aliases):
         if not isinstance(candidate, str):
             continue
 
-        normalized = " ".join(candidate.split())
+        normalized = _normalize_term(candidate)
         key = normalized.casefold()
 
         if normalized and key not in seen:
             seen.add(key)
-            terms.append(normalized)
+            raw_terms.append(normalized)
 
-    return " ".join(terms)
+    # Drop shorter terms that are already wholly contained in a longer term
+    # (as a word-bounded phrase) to prevent duplicate-keyword query bloat.
+    filtered: list[str] = []
+    for index, term in enumerate(raw_terms):
+        pattern = re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", re.IGNORECASE)
+        subsumed = any(
+            other_index != index
+            and len(other) > len(term)
+            and pattern.search(other)
+            for other_index, other in enumerate(raw_terms)
+        )
+        if not subsumed:
+            filtered.append(term)
+
+    field_query = " ".join(filtered)
+    if field_query:
+        return field_query[:4000]
+
+    normalized_context = " ".join(context.split()) if isinstance(context, str) else ""
+    return normalized_context[:4000]
 
 
 def search_authorized_documents(
@@ -84,7 +113,7 @@ def extract_authorized_document_fields(
     model_unavailable = False
 
     for field_index, field in enumerate(fields):
-        retrieval_query = build_retrieval_query(field)
+        retrieval_query = build_retrieval_query(field, query)
         if not retrieval_query:
             raise ValueError(f"Field {field.name!r} has no searchable description.")
 
@@ -137,6 +166,7 @@ def extract_authorized_document_fields(
             field_chunks=field_chunks,
             model_candidates=model_candidates,
             llm_assistance_statuses=llm_assistance_statuses,
+            prefer_llm_for_free_text=use_llm,
         ),
         "query": query,
         "results_count": len(unique_chunks),

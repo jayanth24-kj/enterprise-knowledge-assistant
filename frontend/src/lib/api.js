@@ -109,12 +109,20 @@ export function getApiError(error) {
 }
 
 
-export async function extractDocuments(instance, account, query, fields, topK = 5) {
+export async function extractDocuments(
+  instance,
+  account,
+  query,
+  fields,
+  topK = 5,
+  allowExternalProcessing = false
+) {
   const token = await getAccessToken(instance, account);
 
   const payload = {
     query,
-    top_k: topK
+    top_k: topK,
+    allow_external_processing: allowExternalProcessing
   };
 
   if (Array.isArray(fields)) {
@@ -125,6 +133,7 @@ export async function extractDocuments(instance, account, query, fields, topK = 
     "/retrieval/extract",
     payload,
     {
+      timeout: 300000,
       headers: {
         Authorization: `Bearer ${token}`,
         "Content-Type": "application/json"

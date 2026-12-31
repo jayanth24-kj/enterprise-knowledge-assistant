@@ -12,7 +12,10 @@ from app.services.llm_extraction import (
     ExtractionModelError,
     extract_field_with_llm,
 )
-from app.tools.document_tools import extract_authorized_document_fields
+from app.tools.document_tools import (
+    build_retrieval_query,
+    extract_authorized_document_fields,
+)
 
 
 def make_chunk(content, document_id="doc-1", chunk_id="chunk-1"):
@@ -498,7 +501,7 @@ def test_extracts_each_field_with_separate_authorized_searches():
 
         def search(self, query, principal, top_k):
             self.calls.append((query, principal, top_k))
-            return [first] if "allowance" in query.casefold() else [second]
+            return [first] if query.casefold().startswith("annual allowance") else [second]
 
     fields = [
         ExtractionField(
@@ -528,6 +531,122 @@ def test_extracts_each_field_with_separate_authorized_searches():
     assert result["results_count"] == 2
     assert result["fields"][0]["evidence"][0]["document_id"] == "benefits"
     assert result["fields"][1]["evidence"][0]["document_id"] == "claims"
+
+
+def test_field_retrieval_recovers_evidence_missed_by_combined_query():
+    fields_and_chunks = [
+        (
+            ExtractionField(
+                name="Archive retention period",
+                value_type="number",
+                aliases=["archive retention"],
+            ),
+            make_chunk("Archive retention is 7 years after closure.", "archive", "retention"),
+        ),
+        (
+            ExtractionField(
+                name="Incident escalation contact",
+                value_type="email",
+                aliases=["incident escalation contact"],
+            ),
+            make_chunk(
+                "Incident escalation contact: incident-escalation@example.test.",
+                "incident",
+                "contact",
+            ),
+        ),
+        (
+            ExtractionField(
+                name="Analytics batch schedule",
+                aliases=["analytics batch schedule"],
+            ),
+            make_chunk(
+                "Analytics batch schedule: Tuesday and Thursday at 02:40 IST.",
+                "analytics",
+                "schedule",
+            ),
+        ),
+        (
+            ExtractionField(
+                name="Batch retry limit",
+                value_type="number",
+                aliases=["retry limit"],
+            ),
+            make_chunk("The retry limit for batch jobs is 4 attempts.", "analytics", "retries"),
+        ),
+        (
+            ExtractionField(
+                name="Meridian recovery region",
+                aliases=["recovery region"],
+            ),
+            make_chunk("Meridian uses Hyderabad as its recovery region.", "meridian", "region"),
+        ),
+        (
+            ExtractionField(
+                name="Recovery point objective",
+                value_type="number",
+                aliases=["RPO"],
+            ),
+            make_chunk("The recovery point objective (RPO) is 35 minutes.", "meridian", "rpo"),
+        ),
+        (
+            ExtractionField(
+                name="Director approval risk threshold",
+                value_type="number",
+                aliases=["director approval"],
+            ),
+            make_chunk(
+                "Scores of 72 points or higher require director approval.",
+                "risk",
+                "threshold",
+            ),
+        ),
+        (
+            ExtractionField(
+                name="High-risk supplier review interval",
+                value_type="number",
+                aliases=["supplier review interval"],
+            ),
+            make_chunk(
+                "High-risk supplier review interval is 45 calendar days.",
+                "supplier",
+                "review",
+            ),
+        ),
+    ]
+    context = (
+        "Extract retention, escalation, batch, recovery, and risk details."
+    )
+    chunks_by_query = {
+        build_retrieval_query(field, context): chunk
+        for field, chunk in fields_and_chunks
+    }
+
+    class FieldSpecificRetrieval:
+        def __init__(self):
+            self.queries = []
+
+        def search(self, query, _principal, _top_k):
+            self.queries.append(query)
+            chunk = chunks_by_query.get(query)
+            return [chunk] if chunk else []
+
+    retrieval = FieldSpecificRetrieval()
+    fields = [field for field, _chunk in fields_and_chunks]
+
+    result = extract_authorized_document_fields(
+        context,
+        fields,
+        UserPrincipal(user_id="employee-1"),
+        retrieval,
+    )
+
+    assert len(retrieval.queries) == len(fields)
+    assert all(context not in search_query for search_query in retrieval.queries)
+    assert result["results_count"] == len(fields_and_chunks)
+    assert result["fields_found"] == len(fields_and_chunks)
+    assert [item["status"] for item in result["fields"]] == ["found"] * 8
+    assert all(item["evidence"] for item in result["fields"])
 
 
 def test_duplicate_field_names_are_rejected_before_retrieval():
@@ -812,7 +931,7 @@ def test_provider_failure_isolated_per_field_and_other_field_completes(monkeypat
         def search(self, query, principal, top_k):
             return (
                 [deterministic_chunk]
-                if "subscription cap" in query.casefold()
+                if query.casefold().startswith("subscription cap")
                 else [llm_chunk]
             )
 
@@ -876,3 +995,44 @@ def test_provider_failure_isolated_per_field_and_other_field_completes(monkeypat
     assert second["llm_assistance_status"] == "succeeded"
     assert result["llm_assisted"] is True
     assert "sensitive provider response details" not in str(result)
+
+
+def test_build_retrieval_query_normalizes_snake_case_and_deduplicates_phrases():
+    field = ExtractionField(
+        name="recovery_point_objective",
+        description="Recovery point objective (RPO)",
+        value_type="text",
+        aliases=["recovery point objective", "RPO", "recovery_point_objective"],
+    )
+    query = build_retrieval_query(
+        field,
+        "Extract archive retention, batch schedule, recovery region, and RPO.",
+    )
+    assert "_" not in query
+    assert "archive retention" not in query.casefold()
+    assert query.casefold().count("recovery point objective") == 1
+    assert query.casefold().count("rpo") == 1
+
+
+def test_llm_validation_accepts_scaled_currency_symbol_value():
+    chunk = make_chunk("Capital reserve allocation is $5 million for FY2027.")
+    field = ExtractionField(name="Capital reserve", value_type="currency")
+    model = FakeModel(
+        {
+            "candidates": [
+                {
+                    "value": "$5 million",
+                    "evidence": [
+                        {
+                            "quote": chunk.content,
+                            "evidence_index": 0,
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+
+    candidates = extract_field_with_llm(field, [chunk], model)
+    assert len(candidates) == 1
+    assert candidates[0]["value"] == "$5 million"

@@ -721,3 +721,326 @@ def test_ingestion_emits_batch_performance_metrics(store, caplog):
     assert record.chroma_write_seconds >= 0
     assert record.existing_lookup_seconds >= 0
     assert record.total_seconds >= 0
+
+
+def test_exact_hybrid_search_recovers_top_match_and_isolates_unauthorized(
+    tmp_path,
+    monkeypatch,
+):
+    """Collections above 50 chunks use exact authorized cosine + lexical recall."""
+    import numpy as np
+
+    dim = 8
+
+    class KeywordVectorEmbeddings:
+        def _embed(self, text):
+            lower = text.casefold()
+            vec = [0.0] * dim
+            if "retention" in lower or "retains" in lower:
+                vec[0] = 1.0
+            elif "backup" in lower or "recovery" in lower:
+                vec[1] = 1.0
+            else:
+                vec[2] = 1.0
+            arr = np.asarray(vec, dtype=np.float32)
+            return (arr / np.linalg.norm(arr)).tolist()
+
+        def embed_documents(self, texts):
+            return [self._embed(text) for text in texts]
+
+        def embed_query(self, text):
+            return self._embed(text)
+
+    class RecordingReranker:
+        def __init__(self):
+            self.received_passages = []
+
+        def score(self, _query, passages):
+            self.received_passages = list(passages)
+            return [
+                5.0 if "7 years" in p else -6.0
+                for p in passages
+            ]
+
+    reranker = RecordingReranker()
+    vector_store = ChromaVectorStore(
+        embedding_provider=KeywordVectorEmbeddings(),
+        settings=make_settings(
+            tmp_path,
+            embedding_dimension=dim,
+            relevance_threshold=0.40,
+            local_reranker_score_threshold=-5.0,
+        ),
+        reranker=reranker,
+    )
+
+    chunks = [
+        make_chunk(
+            chunk_id=f"noise-{index}",
+            document_id="doc-noise",
+            owner_id="alice",
+            content=f"Standard operational procedure boilerplate paragraph {index}.",
+        )
+        for index in range(60)
+    ]
+    chunks.append(
+        make_chunk(
+            chunk_id="target-retention",
+            document_id="doc-policy",
+            owner_id="alice",
+            content="Regional archive retains completed vendor records for 7 years.",
+        )
+    )
+    chunks.append(
+        make_chunk(
+            chunk_id="secret-mallory",
+            document_id="doc-mallory",
+            owner_id="mallory",
+            roles=(),
+            content="Secret retention record retains data for 7 years for Mallory only.",
+        )
+    )
+    vector_store.add_chunks(chunks)
+
+    # Even if ChromaDB's approximate query() would miss the target, the exact
+    # authorized path must not depend on it.
+    monkeypatch.setattr(
+        vector_store.collection,
+        "query",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            AssertionError("collection.query should not be used for 62 chunks")
+        ),
+    )
+
+    results = vector_store.search(
+        "archive retention period",
+        UserPrincipal(user_id="alice"),
+        top_k=5,
+    )
+
+    assert len(results) == 1
+    assert results[0].metadata["chunk_id"] == "target-retention"
+    assert all("Mallory" not in p for p in reranker.received_passages)
+    assert len(reranker.received_passages) <= 50
+
+
+def test_exact_hybrid_lexical_path_recovers_rare_code_even_with_low_cosine(
+    tmp_path,
+):
+    """Exact lexical stem matching rescues rare identifiers/acronyms for reranking."""
+    dim = 4
+
+    class FlatEmbeddings:
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [0.0, 1.0, 0.0, 0.0]
+
+    class ExactMatchReranker:
+        def __init__(self):
+            self.received = []
+
+        def score(self, _query, passages):
+            self.received = list(passages)
+            return [6.0 if "ZX-904" in p else -8.0 for p in passages]
+
+    reranker = ExactMatchReranker()
+    vector_store = ChromaVectorStore(
+        embedding_provider=FlatEmbeddings(),
+        settings=make_settings(
+            tmp_path,
+            embedding_dimension=dim,
+            relevance_threshold=0.40,
+            local_reranker_score_threshold=-5.0,
+        ),
+        reranker=reranker,
+    )
+
+    chunks = [
+        make_chunk(
+            chunk_id=f"filler-{i}",
+            document_id="doc-filler",
+            owner_id="alice",
+            content=f"General guideline section {i} covering routine procedures.",
+        )
+        for i in range(60)
+    ]
+    chunks.append(
+        make_chunk(
+            chunk_id="code-chunk",
+            document_id="doc-codes",
+            owner_id="alice",
+            content="Exception code ZX-904 applies to cross-border invoice audits.",
+        )
+    )
+    vector_store.add_chunks(chunks)
+
+    results = vector_store.search(
+        "What does exception code ZX-904 cover?",
+        UserPrincipal(user_id="alice"),
+        top_k=5,
+    )
+
+    assert len(results) == 1
+    assert results[0].metadata["chunk_id"] == "code-chunk"
+
+
+def test_exact_hybrid_rejects_boolean_and_malformed_vectors_and_handles_zero_vector(
+    tmp_path,
+    monkeypatch,
+    caplog,
+):
+    """Exact hybrid rejects boolean/malformed vectors and safely handles zero vectors."""
+    dim = 4
+
+    class UnitEmbeddings:
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [1.0, 0.0, 0.0, 0.0]
+
+    vector_store = ChromaVectorStore(
+        embedding_provider=UnitEmbeddings(),
+        settings=make_settings(
+            tmp_path,
+            embedding_dimension=dim,
+            relevance_threshold=0.50,
+        ),
+    )
+
+    good_chunk = make_chunk(chunk_id="good-0", owner_id="alice", content="Valid passage.")
+    zero_meta = dict(good_chunk.metadata, chunk_id="zero-1")
+    bool_meta = dict(good_chunk.metadata, chunk_id="bool-2")
+    bad_dim_meta = dict(good_chunk.metadata, chunk_id="baddim-3")
+    nan_meta = dict(good_chunk.metadata, chunk_id="nan-4")
+    str_meta = dict(good_chunk.metadata, chunk_id="str-5")
+    nested_meta = dict(good_chunk.metadata, chunk_id="nested-6")
+
+    # Report total > 50 to activate exact_hybrid path.
+    monkeypatch.setattr(vector_store.collection, "count", lambda: 60)
+    monkeypatch.setattr(
+        vector_store.collection,
+        "get",
+        lambda **_kwargs: {
+            "ids": ["good-0", "zero-1", "bool-2", "baddim-3", "nan-4", "str-5", "nested-6"],
+            "documents": ["Valid passage."] * 7,
+            "metadatas": [
+                good_chunk.metadata,
+                zero_meta,
+                bool_meta,
+                bad_dim_meta,
+                nan_meta,
+                str_meta,
+                nested_meta,
+            ],
+            "embeddings": [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+                [True, False, True, False],
+                [1.0, 0.0],
+                [float("nan"), 0.0, 0.0, 0.0],
+                "not-a-vector",
+                [[1.0, 0.0, 0.0, 0.0]],
+            ],
+        },
+    )
+
+    with caplog.at_level(logging.INFO, logger="app.retrieval.chroma_store"):
+        results = vector_store.search("valid passage", UserPrincipal(user_id="alice"))
+
+    assert [item.metadata["chunk_id"] for item in results] == ["good-0"]
+    assert "invalid_candidates=5" in caplog.text
+    assert "authorized=2" in caplog.text
+    assert "below_threshold=1" in caplog.text
+
+
+def test_exact_hybrid_handles_zero_query_vector_and_empty_embeddings(
+    tmp_path,
+    monkeypatch,
+):
+    """Zero query vector and empty embeddings return [] without error."""
+    dim = 4
+
+    class ZeroQueryEmbeddings:
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [0.0, 0.0, 0.0, 0.0]
+
+    vector_store = ChromaVectorStore(
+        embedding_provider=ZeroQueryEmbeddings(),
+        settings=make_settings(tmp_path, embedding_dimension=dim),
+    )
+    chunk = make_chunk(chunk_id="c-1", owner_id="alice", content="Authorized text.")
+
+    monkeypatch.setattr(vector_store.collection, "count", lambda: 60)
+    monkeypatch.setattr(
+        vector_store.collection,
+        "get",
+        lambda **_kwargs: {
+            "ids": ["c-1"],
+            "documents": ["Authorized text."],
+            "metadatas": [chunk.metadata],
+            "embeddings": [[1.0, 0.0, 0.0, 0.0]],
+        },
+    )
+    assert vector_store.search("test", UserPrincipal(user_id="alice")) == []
+
+    monkeypatch.setattr(
+        vector_store.collection,
+        "get",
+        lambda **_kwargs: {
+            "ids": [],
+            "documents": [],
+            "metadatas": [],
+            "embeddings": [],
+        },
+    )
+    assert vector_store.search("test", UserPrincipal(user_id="alice")) == []
+
+
+def test_exact_hybrid_diagnostics_reflect_full_authorized_pool(tmp_path, caplog):
+    """authorized_count and below_threshold_count reflect the full authorized pool."""
+    dim = 4
+
+    class ConstantEmbeddings:
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [1.0, 0.0, 0.0, 0.0]
+
+    class SelectiveReranker:
+        def score(self, _query, passages):
+            return [5.0 if "needle" in p else -6.0 for p in passages]
+
+    vector_store = ChromaVectorStore(
+        embedding_provider=ConstantEmbeddings(),
+        settings=make_settings(
+            tmp_path,
+            embedding_dimension=dim,
+            local_reranker_score_threshold=-5.0,
+        ),
+        reranker=SelectiveReranker(),
+    )
+    chunks = [
+        make_chunk(
+            chunk_id=f"c-{i}",
+            owner_id="alice",
+            content="needle passage" if i == 0 else f"filler text {i}",
+        )
+        for i in range(60)
+    ]
+    vector_store.add_chunks(chunks)
+
+    with caplog.at_level(logging.INFO, logger="app.retrieval.chroma_store"):
+        results = vector_store.search("needle", UserPrincipal(user_id="alice"), top_k=5)
+
+    assert len(results) == 1
+    assert "authorized=60" in caplog.text
+    assert "below_threshold=59" in caplog.text
+    assert "accepted=1" in caplog.text
+    assert "mode=exact_hybrid" in caplog.text

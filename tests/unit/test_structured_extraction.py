@@ -728,3 +728,349 @@ def test_purpose_evidence_contains_only_purpose_label_and_value():
     assert item["status"] == "found"
     assert item["evidence"][0]["text"].startswith("Document purpose:")
     assert "Classification:" not in item["evidence"][0]["text"]
+
+
+def test_morphological_alias_matching_handles_noun_verb_variants():
+    """Nominalized field aliases match inflected verbs across varied documents."""
+    cases = [
+        (
+            ExtractionField(
+                name="Archive retention period",
+                value_type="number",
+                aliases=["archive retention", "retention"],
+            ),
+            "Regional archive retains completed vendor evaluations for 7 years after closure.",
+            "7",
+        ),
+        (
+            ExtractionField(
+                name="maximum_export_retries",
+                value_type="number",
+                aliases=["maximum export retries", "export retries"],
+            ),
+            "Nightly export pipeline allows a maximum of exactly 4 retries.",
+            "4",
+        ),
+        (
+            ExtractionField(
+                name="vendor_onboarding_risk_score_threshold",
+                value_type="number",
+                aliases=["vendor onboarding risk score threshold", "risk score threshold"],
+            ),
+            "Vendor onboarding risk scores of 72 points or higher require director approval.",
+            "72",
+        ),
+        (
+            ExtractionField(
+                name="high_risk_supplier_review_interval",
+                value_type="number",
+                aliases=["high-risk supplier review interval", "review interval"],
+            ),
+            "High-risk supplier reviews must occur every 45 calendar days.",
+            "45",
+        ),
+        (
+            ExtractionField(
+                name="Employee badge expiration",
+                value_type="number",
+                aliases=["badge expiration"],
+            ),
+            "Temporary contractor badges expire after 30 days.",
+            "30",
+        ),
+    ]
+
+    for field, text, expected in cases:
+        result = extract_structured_fields([field], [make_chunk(text)])
+        item = result["fields"][0]
+        assert item["status"] == "found", f"Failed to extract {field.name!r} from {text!r}"
+        assert item["value"] == expected
+
+
+def test_number_extraction_prefers_value_nearest_alias_over_section_prefix():
+    field = ExtractionField(
+        name="Data retention period",
+        value_type="number",
+        aliases=["retention"],
+    )
+    chunk = make_chunk(
+        "Section 12. Audit logs retention requires storage for 36 months."
+    )
+
+    result = extract_structured_fields([field], [chunk])
+    item = result["fields"][0]
+
+    assert item["status"] == "found"
+    assert item["value"] == "36"
+
+
+def test_prefer_llm_suppresses_false_conflict_with_full_sentence_dump():
+    field = ExtractionField(
+        name="Archive retention period",
+        value_type="text",
+        aliases=["archive retention", "completed supplier assessments"],
+    )
+    sentence = (
+        "Atlas archive retains completed supplier assessments "
+        "exactly 7 years after contract closure."
+    )
+    chunk = make_chunk(sentence)
+    llm_evidence = {
+        "text": sentence,
+        "document_id": chunk.metadata["document_id"],
+        "source": chunk.metadata["source"],
+        "file_type": chunk.metadata["file_type"],
+        "chunk_id": chunk.metadata["chunk_id"],
+        "page_number": chunk.metadata["page_number"],
+        "relevance_score": chunk.relevance_score,
+        "matched_alias": None,
+    }
+
+    result = extract_structured_fields(
+        [field],
+        [chunk],
+        model_candidates={
+            field.name: [
+                {"value": "7 years after contract closure", "evidence": llm_evidence}
+            ]
+        },
+        prefer_llm_for_free_text=True,
+    )
+
+    item = result["fields"][0]
+    assert item["status"] == "found"
+    assert item["value"] == "7 years after contract closure"
+    assert item["conflicting_values"] == []
+
+
+def test_prefer_llm_suppresses_bare_number_subsumed_by_unit_value():
+    field = ExtractionField(
+        name="Archive retention period",
+        value_type="number",
+        aliases=["archive retention", "retention"],
+    )
+    sentence = "Legal archive retains signed contracts for 7 years after termination."
+    chunk = make_chunk(sentence)
+    llm_evidence = {
+        "text": sentence,
+        "document_id": chunk.metadata["document_id"],
+        "source": chunk.metadata["source"],
+        "file_type": chunk.metadata["file_type"],
+        "chunk_id": chunk.metadata["chunk_id"],
+        "page_number": chunk.metadata["page_number"],
+        "relevance_score": chunk.relevance_score,
+        "matched_alias": None,
+    }
+
+    result = extract_structured_fields(
+        [field],
+        [chunk],
+        model_candidates={field.name: [{"value": "7 years", "evidence": llm_evidence}]},
+        prefer_llm_for_free_text=True,
+    )
+
+    item = result["fields"][0]
+    assert item["status"] == "found"
+    assert item["value"] == "7 years"
+    assert item["conflicting_values"] == []
+
+
+def test_prefer_llm_preserves_real_cross_document_numeric_unit_conflict():
+    field = ExtractionField(
+        name="Archive retention period",
+        value_type="number",
+        aliases=["archive retention", "retention"],
+    )
+    chunk_a = make_chunk("Archive retains contracts for 7 years after closure.")
+    chunk_b = make_chunk("Archive retains contracts for 7 months after closure.")
+    chunk_b.metadata.update(document_id="document-2", source="addendum.pdf", page_number=2)
+
+    ev_a = {
+        "text": chunk_a.content,
+        "document_id": "document-1",
+        "source": "operations.pdf",
+        "file_type": "pdf",
+        "chunk_id": "chunk-1",
+        "page_number": 1,
+        "relevance_score": 0.9,
+        "matched_alias": None,
+    }
+    ev_b = {
+        "text": chunk_b.content,
+        "document_id": "document-2",
+        "source": "addendum.pdf",
+        "file_type": "pdf",
+        "chunk_id": "chunk-2",
+        "page_number": 2,
+        "relevance_score": 0.85,
+        "matched_alias": None,
+    }
+
+    result = extract_structured_fields(
+        [field],
+        [chunk_a, chunk_b],
+        model_candidates={
+            field.name: [
+                {"value": "7 years", "evidence": ev_a},
+                {"value": "7 months", "evidence": ev_b},
+            ]
+        },
+        prefer_llm_for_free_text=True,
+    )
+
+    item = result["fields"][0]
+    assert item["status"] == "conflict"
+    assert set(item["conflicting_values"]) == {"7 years", "7 months"}
+
+
+def test_multi_word_alias_does_not_false_match_single_generic_word():
+    field = ExtractionField(
+        name="Annual audit interval",
+        value_type="number",
+        aliases=["audit interval"],
+    )
+    chunk = make_chunk("The quarterly audit completed 3 checklist items.")
+
+    result = extract_structured_fields([field], [chunk])
+    assert result["fields"][0]["status"] == "not_found"
+
+
+def test_same_page_region_conflict_ap_does_not_subsume_apac():
+    field = ExtractionField(name="Region", value_type="text", aliases=["region"])
+    sentence_a = "Primary region is APAC."
+    sentence_b = "Backup region is AP."
+    chunk_a = make_chunk(sentence_a)
+    chunk_b = make_chunk(sentence_b)
+    chunk_b.metadata["chunk_id"] = "chunk-2"
+    ev_b = {
+        "text": sentence_b,
+        "document_id": chunk_b.metadata["document_id"],
+        "source": chunk_b.metadata["source"],
+        "file_type": chunk_b.metadata["file_type"],
+        "chunk_id": chunk_b.metadata["chunk_id"],
+        "page_number": chunk_b.metadata["page_number"],
+        "relevance_score": chunk_b.relevance_score,
+        "matched_alias": None,
+    }
+
+    result = extract_structured_fields(
+        [field],
+        [chunk_a, chunk_b],
+        model_candidates={field.name: [{"value": "AP", "evidence": ev_b}]},
+        prefer_llm_for_free_text=True,
+    )
+
+    item = result["fields"][0]
+    assert item["status"] == "conflict"
+    assert item["value"] is None
+    assert set(item["conflicting_values"]) == {sentence_a, "AP"}
+
+
+def test_numeric_boundary_7_years_vs_17_years_preserves_conflict():
+    field = ExtractionField(name="Retention", value_type="number", aliases=["retention"])
+    sentence_a = "Retention is 7 years."
+    sentence_b = "Retention is 17 years."
+    chunk_a = make_chunk(sentence_a)
+    chunk_b = make_chunk(sentence_b)
+    chunk_b.metadata["chunk_id"] = "chunk-2"
+    ev_a = {
+        "text": sentence_a,
+        "document_id": chunk_a.metadata["document_id"],
+        "source": chunk_a.metadata["source"],
+        "file_type": chunk_a.metadata["file_type"],
+        "chunk_id": chunk_a.metadata["chunk_id"],
+        "page_number": chunk_a.metadata["page_number"],
+        "relevance_score": chunk_a.relevance_score,
+        "matched_alias": None,
+    }
+    ev_b = {
+        "text": sentence_b,
+        "document_id": chunk_b.metadata["document_id"],
+        "source": chunk_b.metadata["source"],
+        "file_type": chunk_b.metadata["file_type"],
+        "chunk_id": chunk_b.metadata["chunk_id"],
+        "page_number": chunk_b.metadata["page_number"],
+        "relevance_score": chunk_b.relevance_score,
+        "matched_alias": None,
+    }
+
+    result = extract_structured_fields(
+        [field],
+        [chunk_a, chunk_b],
+        model_candidates={
+            field.name: [
+                {"value": "7 years", "evidence": ev_a},
+                {"value": "17 years", "evidence": ev_b},
+            ]
+        },
+        prefer_llm_for_free_text=True,
+    )
+
+    item = result["fields"][0]
+    assert item["status"] == "conflict"
+    assert set(item["conflicting_values"]) == {"7 years", "17 years"}
+
+
+def test_cross_sentence_same_page_7_years_vs_7_days_preserves_conflict():
+    field = ExtractionField(name="Retention", value_type="number", aliases=["retention"])
+    sentence_a = "Retention is 7 years."
+    sentence_b = "Retention is 7 days."
+    chunk_a = make_chunk(sentence_a)
+    chunk_b = make_chunk(sentence_b)
+    chunk_b.metadata["chunk_id"] = "chunk-2"
+    ev_b = {
+        "text": sentence_b,
+        "document_id": chunk_b.metadata["document_id"],
+        "source": chunk_b.metadata["source"],
+        "file_type": chunk_b.metadata["file_type"],
+        "chunk_id": chunk_b.metadata["chunk_id"],
+        "page_number": chunk_b.metadata["page_number"],
+        "relevance_score": chunk_b.relevance_score,
+        "matched_alias": None,
+    }
+
+    result = extract_structured_fields(
+        [field],
+        [chunk_a, chunk_b],
+        model_candidates={field.name: [{"value": "7 days", "evidence": ev_b}]},
+        prefer_llm_for_free_text=True,
+    )
+
+    item = result["fields"][0]
+    assert item["status"] == "conflict"
+    assert set(item["conflicting_values"]) == {"7", "7 days"}
+
+
+def test_short_exact_alias_does_not_match_inside_unrelated_word():
+    field = ExtractionField(name="Retention code", value_type="number", aliases=["ret"])
+    result = extract_structured_fields([field], [make_chunk("Secret code is 999.")])
+    assert result["fields"][0]["status"] == "not_found"
+
+
+def test_stopword_only_alias_does_not_trigger_match():
+    field = ExtractionField(name="Test field", value_type="number", aliases=["period"])
+    result = extract_structured_fields([field], [make_chunk("Grace period is 14 days.")])
+    assert result["fields"][0]["status"] == "not_found"
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("retried", "retry"),
+        ("approval", "approved"),
+        ("closure", "close"),
+        ("storage", "store"),
+        ("expiry", "expire"),
+        ("suspension", "suspend"),
+    ],
+)
+def test_shared_stemmer_matches_enterprise_noun_verb_pairs(first, second):
+    from app.core.text_normalization import stem_word
+
+    assert stem_word(first) == stem_word(second)
+
+
+def test_shared_stemmer_does_not_collapse_unit_onto_united():
+    from app.core.text_normalization import stem_word
+
+    assert stem_word("unit") != stem_word("united")

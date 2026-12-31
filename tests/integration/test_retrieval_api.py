@@ -1006,10 +1006,10 @@ def test_extract_automatic_schema_searches_using_field_definitions(
     assert captured["original_query"] == original_query
     assert len(captured["retrieval_queries"]) == 2
     first_query, second_query = [item.casefold() for item in captured["retrieval_queries"]]
-    assert "employee name" in first_query
+    assert "employee name" in first_query or "the employee's full name" in first_query
     assert "employee full name" in first_query
     assert "employee id" not in first_query
-    assert "employee id" in second_query
+    assert "employee id" in second_query or "the employee's unique identifier" in second_query
     assert "employee identifier" in second_query
     assert "employee name" not in second_query
     assert all("do not guess" not in item for item in captured["retrieval_queries"])

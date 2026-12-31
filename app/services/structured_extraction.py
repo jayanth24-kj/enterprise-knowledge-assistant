@@ -2,6 +2,7 @@
 
 import re
 
+from app.core.text_normalization import content_stems, stem_word
 from app.schemas.extraction import ExtractionField
 
 _PATTERNS = {
@@ -53,14 +54,107 @@ _TIME_ZONE = re.compile(
     re.IGNORECASE,
 )
 _DURATION = re.compile(
-    r"\b(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+"
-    r"(?:business|working|calendar)\s+days?\b",
+    r"\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d+)\s+"
+    r"(?:(?:business|working|calendar)\s+)?(?:years?|months?|weeks?|days?|hours?|minutes?|seconds?)\b",
     re.IGNORECASE,
 )
 _FORMATS = re.compile(
     r"\b(?:PDF|TXT|Markdown|DOCX?|XLSX?|PPTX?|CSV|JSON|HTML|XML)\b",
     re.IGNORECASE,
 )
+_EXTRACTION_STOPWORDS = frozenset({
+    "period", "value", "limit", "interval", "threshold", "number", "count",
+    "maximum", "minimum", "max", "min", "total", "amount", "level",
+})
+_BARE_NUMBER = re.compile(r"^\d+(?:,\d{3})*(?:\.\d+)?$")
+_LEADING_NUMBER = re.compile(r"^(\d+(?:,\d{3})*(?:\.\d+)?)\s+\S")
+
+
+def _stem_word(word: str) -> str:
+    return stem_word(word)
+
+
+def _content_stems(text: str) -> list[str]:
+    return content_stems(text, extra_stopwords=_EXTRACTION_STOPWORDS)
+
+
+def _contains_phrase(haystack: str, needle: str) -> bool:
+    """Return True when needle appears in haystack on word boundaries."""
+    clean_needle = " ".join(needle.split())
+    if not clean_needle:
+        return False
+    pattern = re.compile(rf"(?<!\w){re.escape(clean_needle)}(?!\w)", re.IGNORECASE)
+    return bool(pattern.search(" ".join(haystack.split())))
+
+
+def _same_sentence(det_text: str, llm_text: str) -> bool:
+    """Return True when two normalized evidence excerpts refer to the same sentence."""
+    det = " ".join(det_text.split()).casefold()
+    llm = " ".join(llm_text.split()).casefold()
+    if not det or not llm:
+        return False
+    if det == llm:
+        return True
+    return _contains_phrase(det, llm) or _contains_phrase(llm, det)
+
+
+def _is_stopword_only_alias(alias: str) -> bool:
+    return not _content_stems(alias)
+
+
+def _match_sentence_alias(
+    field: ExtractionField,
+    sentence: str,
+    aliases: list[str],
+    kind: str | None,
+) -> str | None:
+    """Match an alias by word-bounded exact phrase first, then stem overlap."""
+    usable_aliases = [
+        alias
+        for alias in aliases
+        if alias.strip() and not _is_stopword_only_alias(alias)
+    ]
+
+    exact = next(
+        (
+            alias
+            for alias in usable_aliases
+            if _contains_phrase(sentence, alias)
+        ),
+        None,
+    )
+    if exact is not None:
+        return exact
+
+    # Keep specialized label kinds strict so headings/notes do not false-match.
+    if kind in {"classification", "purpose", "desk_name", "duration", "formats"}:
+        return None
+
+    sentence_stems = set(_content_stems(sentence))
+    if not sentence_stems:
+        return None
+
+    # First check aliases where every meaningful word stem appears in the sentence.
+    # For multi-word aliases, require at least two content stems to match unless
+    # the alias itself was originally a single word.
+    for alias in usable_aliases:
+        alias_stems = list(dict.fromkeys(_content_stems(alias)))
+        raw_words = re.findall(r"[a-z0-9]+", re.sub(r"[_-]+", " ", alias).casefold())
+        if not alias_stems:
+            continue
+        if len(raw_words) > 1 and len(alias_stems) < 2:
+            continue
+        if all(stem in sentence_stems for stem in alias_stems):
+            return alias
+
+    # Fallback to high overlap with the field name's meaningful stems.
+    name_stems = list(dict.fromkeys(_content_stems(field.name)))
+    if len(name_stems) >= 2:
+        matched_count = sum(1 for stem in name_stems if stem in sentence_stems)
+        if matched_count >= 2 and matched_count / len(name_stems) >= 0.75:
+            return field.name
+
+    return None
 
 
 def _sentences(content: str) -> list[str]:
@@ -169,6 +263,30 @@ def _extract_value(value_type: str, sentence: str, matched_alias: str | None = N
 
     if value_type == "time" and matched_alias and matched_alias.strip().casefold() == "to":
         return matches[-1].group(0).strip()
+
+    if value_type == "number" and len(matches) > 1 and matched_alias:
+        target_stems = set(_content_stems(matched_alias))
+        anchor_positions: list[int] = []
+        exact_match = re.search(re.escape(matched_alias), sentence, re.IGNORECASE)
+        if exact_match:
+            anchor_positions.append((exact_match.start() + exact_match.end()) // 2)
+        elif target_stems:
+            for word_match in re.finditer(r"[a-z0-9]+", sentence, re.IGNORECASE):
+                if _stem_word(word_match.group(0).casefold()) in target_stems:
+                    anchor_positions.append((word_match.start() + word_match.end()) // 2)
+        if anchor_positions:
+            def _number_rank(match: re.Match) -> tuple[int, int]:
+                prefix = sentence[max(0, match.start() - 16) : match.start()]
+                is_reference_num = 1 if re.search(
+                    r"\b(?:section|page|clause|article|step|version|item|figure|table|rev)\s*\.?\s*$",
+                    prefix,
+                    re.IGNORECASE,
+                ) else 0
+                mid = (match.start() + match.end()) // 2
+                distance = min(abs(mid - pos) for pos in anchor_positions)
+                return (is_reference_num, distance)
+
+            return min(matches, key=_number_rank).group(0).strip()
 
     return matches[0].group(0).strip()
 
@@ -306,14 +424,7 @@ def _extract_field_candidates(field: ExtractionField, chunks: list) -> tuple[lis
             ):
                 continue
 
-            matched_alias = next(
-                (
-                    alias
-                    for alias in aliases
-                    if re.search(re.escape(alias), sentence, re.IGNORECASE)
-                ),
-                None,
-            )
+            matched_alias = _match_sentence_alias(field, sentence, aliases, kind)
 
             value = None
             evidence_text = sentence
@@ -412,6 +523,35 @@ def _extract_field_candidates(field: ExtractionField, chunks: list) -> tuple[lis
     return ordered, duplicate_count
 
 
+def _is_full_sentence_dump(
+    field: ExtractionField,
+    kind: str | None,
+    candidate_value: str,
+    evidence: dict,
+) -> bool:
+    """Return True when a deterministic text value is just the raw sentence."""
+    if field.value_type != "text" or kind is not None:
+        return False
+    if re.search(r"\bproject\s+name\b", _field_context(field)):
+        return False
+    norm_val = " ".join(candidate_value.split()).casefold()
+    norm_ev = " ".join(evidence["text"].split()).casefold()
+    return bool(norm_val) and norm_val == norm_ev
+
+
+def _bare_number_matches_with_unit(
+    bare_value: str,
+    unit_value: str,
+) -> bool:
+    """Return True when bare_value is just the numeric part of unit_value."""
+    bare = bare_value.strip()
+    unit = unit_value.strip()
+    if not _BARE_NUMBER.fullmatch(bare):
+        return False
+    match = _LEADING_NUMBER.match(unit)
+    return bool(match and match.group(1) == bare)
+
+
 def extract_structured_fields(
     fields: list[ExtractionField],
     chunks: list | None = None,
@@ -419,6 +559,7 @@ def extract_structured_fields(
     field_chunks: dict[str, list] | None = None,
     model_candidates: dict[str, list[dict]] | None = None,
     llm_assistance_statuses: dict[str, str] | None = None,
+    prefer_llm_for_free_text: bool = False,
 ) -> dict:
     """Extract values, detect conflicts and preserve supporting evidence."""
     field_names = [field.name.casefold() for field in fields]
@@ -428,11 +569,64 @@ def extract_structured_fields(
     extracted = []
 
     for field in fields:
+        kind = _field_kind(field)
         candidates, duplicate_count = _extract_field_candidates(
             field,
             (field_chunks or {}).get(field.name, chunks or []),
         )
         llm_candidates = (model_candidates or {}).get(field.name, [])
+
+        # When LLM extraction is explicitly enabled and returned verified
+        # verbatim spans, suppress raw full-sentence deterministic dumps and
+        # bare numeric candidates ONLY for the exact same (document_id,
+        # page_number) and the same sentence where the LLM value matches on
+        # word boundaries. Conflicts across sentences, pages, or documents
+        # remain fully preserved.
+        if prefer_llm_for_free_text and llm_candidates:
+            llm_entries_by_loc: dict[tuple, list[tuple[str, str]]] = {}
+            for model_candidate in llm_candidates:
+                ev = model_candidate["evidence"]
+                loc = (ev["document_id"], ev["page_number"])
+                llm_entries_by_loc.setdefault(loc, []).append(
+                    (
+                        " ".join(model_candidate["value"].split()),
+                        " ".join(ev["text"].split()),
+                    )
+                )
+
+            filtered_candidates = []
+            for candidate in candidates:
+                remaining_ev = []
+                for ev in candidate["evidence"]:
+                    loc = (ev["document_id"], ev["page_number"])
+                    llm_entries = llm_entries_by_loc.get(loc, [])
+                    norm_ev_text = " ".join(ev["text"].split())
+                    is_subsumed_dump = (
+                        _is_full_sentence_dump(field, kind, candidate["value"], ev)
+                        and any(
+                            _same_sentence(norm_ev_text, llm_ev)
+                            and _contains_phrase(norm_ev_text, llm_val)
+                            for llm_val, llm_ev in llm_entries
+                        )
+                    )
+                    is_subsumed_number = (
+                        field.value_type == "number"
+                        and any(
+                            _same_sentence(norm_ev_text, llm_ev)
+                            and _bare_number_matches_with_unit(candidate["value"], llm_val)
+                            and _contains_phrase(norm_ev_text, llm_val)
+                            for llm_val, llm_ev in llm_entries
+                        )
+                    )
+                    if is_subsumed_dump or is_subsumed_number:
+                        duplicate_count += 1
+                        continue
+                    remaining_ev.append(ev)
+                if remaining_ev:
+                    filtered_candidates.append(
+                        {"value": candidate["value"], "evidence": remaining_ev}
+                    )
+            candidates = filtered_candidates
 
         candidate_map = {
             _value_key(candidate["value"]): candidate

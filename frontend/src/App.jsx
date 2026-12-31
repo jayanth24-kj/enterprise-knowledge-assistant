@@ -102,6 +102,7 @@ function App() {
   const [uploadProgress, setUploadProgress] = useState(null);
   const [dragging, setDragging] = useState(false);
   const [extractionQuery, setExtractionQuery] = useState("");
+  const [allowExternalExtraction, setAllowExternalExtraction] = useState(false);
   const [extractionResult, setExtractionResult] = useState(null);
   const [extracting, setExtracting] = useState(false);
   const [extractionError, setExtractionError] = useState("");
@@ -352,6 +353,13 @@ function App() {
       return;
     }
 
+    if (!allowExternalExtraction) {
+      setExtractionError(
+        "Consent to configured LLM processing is required for automatic field identification."
+      );
+      return;
+    }
+
     setExtracting(true);
     setExtractionError("");
     setExtractionResult(null);
@@ -362,7 +370,8 @@ function App() {
         account,
         cleanQuery,
         undefined,
-        5
+        5,
+        allowExternalExtraction
       );
 
       setExtractionResult(response);
@@ -370,6 +379,7 @@ function App() {
       setExtractionError(getApiError(error));
     } finally {
       setExtracting(false);
+      setAllowExternalExtraction(false);
     }
   }
 
@@ -887,7 +897,7 @@ function App() {
                               <strong>
                                 {typeof result.relevance_score === "number"
                                   ? `${(result.relevance_score * 100).toFixed(1)}%`
-                                  : "â€”"}
+                                  : "—"}
                               </strong>
                             </div>
                           </div>
@@ -897,7 +907,7 @@ function App() {
                             <a href={`#source-${result.source_id || result.chunk_id || result.document_id || index}`}>
                               [{result.source_id || index + 1}]
                             </a>
-                            {result.chunk_id ? ` Â· CHUNK ${result.chunk_id}` : ""}
+                            {result.chunk_id ? ` · CHUNK ${result.chunk_id}` : ""}
                           </p>
 
                           <div className="source-excerpt">
@@ -920,7 +930,7 @@ function App() {
                   <div className="searching-spinner"><LoaderCircle size={21} /></div>
                   <div>
                     <strong>Exploring your knowledge</strong>
-                    <span>Searching documents you are authorised to accessâ€¦</span>
+                    <span>Searching documents you are authorized to access…</span>
                   </div>
                 </div>
               )}
@@ -954,6 +964,7 @@ function App() {
                   value={extractionQuery}
                   onChange={(event) => {
                     setExtractionQuery(event.target.value);
+                    setAllowExternalExtraction(false);
                     setExtractionError("");
                     setExtractionResult(null);
                   }}
@@ -967,9 +978,26 @@ function App() {
                   data types or matching aliases.
                 </p>
 
+                <label className="extraction-consent">
+                  <input
+                    type="checkbox"
+                    checked={allowExternalExtraction}
+                    onChange={(event) => {
+                      setAllowExternalExtraction(event.target.checked);
+                      setExtractionError("");
+                    }}
+                  />
+                  <span>
+                    I consent to sending this instruction and authorized
+                    matching passages to the configured LLM provider chain,
+                    including enabled fallbacks, for this extraction only.
+                  </span>
+                </label>
+
                 <div className="extraction-actions">
                   <span>
-                    Document retrieval and value extraction remain local.
+                    Retrieval remains authorization-filtered; provider
+                    processing also requires server-side approval.
                   </span>
 
                   <button

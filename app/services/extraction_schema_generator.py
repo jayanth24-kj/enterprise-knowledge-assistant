@@ -28,13 +28,17 @@ Return ONLY valid JSON in this exact shape:
 Rules:
 - Return between 1 and 20 fields.
 - Use only these value_type values: text, date, time, number, currency, email, phone.
-- Use concise, meaningful field names.
-- Include useful document wording as aliases, with no more than 10 aliases per field.
+- Use concise, human-readable field names (Title or sentence case, never snake_case).
+- Include useful alternate document phrasings (both noun and verb forms
+  where natural) as aliases, with no more than 10 aliases per field.
 - Distinguish a numeric amount from its currency unit:
   - Budget amount, total amount, or monetary quantity with scale must use value_type "number".
   - Currency name or unit alone (dollars, rupees, euros, pounds) must use value_type "text".
   - Do not classify a numeric amount as "currency" merely because its source
   includes a currency word.
+- Use value_type "number" for counts, limits, thresholds, scores, and
+  single-number durations/intervals (e.g. years, days, minutes, retries),
+  and "text" for schedules, regions, names, or multi-part descriptions.
 - Do not invent document values or claim that information exists.
 - Do not include Markdown fences or explanatory prose.
 """
