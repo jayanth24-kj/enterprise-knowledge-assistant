@@ -222,3 +222,66 @@ def test_incremental_chunk_iterator_accepts_multiple_source_documents(settings):
         "Document 1",
         "Document 2",
     ]
+
+
+def test_orphaned_trailing_heading_propagates_to_next_page_same_document():
+    page_settings = Settings(_env_file=None, chunk_size=500, chunk_overlap=50)
+    page_1 = make_document(
+        "Introductory clause text.\n(3) ACCOUNT MANAGEMENT | DISABLE ACCOUNTS",
+        {
+            "document_id": "doc-policy",
+            "source": "policy.pdf",
+            "file_type": "pdf",
+            "page_number": 47,
+        },
+    )
+    page_2 = make_document(
+        "(a) Have expired;\n(b) Are no longer associated with a user;",
+        {
+            "document_id": "doc-policy",
+            "source": "policy.pdf",
+            "file_type": "pdf",
+            "page_number": 48,
+        },
+    )
+    other_doc = make_document(
+        "(a) Completely unrelated document.",
+        {
+            "document_id": "doc-other",
+            "source": "other.pdf",
+            "file_type": "pdf",
+            "page_number": 1,
+        },
+    )
+
+    chunks = list(iter_document_chunks([page_1, page_2, other_doc], page_settings))
+    assert len(chunks) == 3
+    assert "(3) ACCOUNT MANAGEMENT | DISABLE ACCOUNTS" in chunks[1].content
+    assert "(a) Have expired;" in chunks[1].content
+    assert "(3) ACCOUNT MANAGEMENT | DISABLE ACCOUNTS" not in chunks[2].content
+
+
+def test_orphaned_heading_does_not_prepend_when_next_page_starts_new_heading():
+    page_settings = Settings(_env_file=None, chunk_size=500, chunk_overlap=50)
+    page_1 = make_document(
+        "Summary paragraph.\n4.2 Data Retention Policy",
+        {
+            "document_id": "doc-policy",
+            "source": "policy.pdf",
+            "file_type": "pdf",
+            "page_number": 1,
+        },
+    )
+    page_2 = make_document(
+        "4.3 Access Review Policy\nReviews occur quarterly.",
+        {
+            "document_id": "doc-policy",
+            "source": "policy.pdf",
+            "file_type": "pdf",
+            "page_number": 2,
+        },
+    )
+
+    chunks = list(iter_document_chunks([page_1, page_2], page_settings))
+    assert "4.2 Data Retention Policy" not in chunks[1].content
+    assert chunks[1].content.startswith("4.3 Access Review Policy")

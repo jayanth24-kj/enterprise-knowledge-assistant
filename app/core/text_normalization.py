@@ -21,10 +21,13 @@ INSTRUCTION_STOPWORDS = frozenset({
 })
 
 # Compound alphanumeric identifiers containing both letter(s) and digit(s),
-# e.g., AC-2, REQ-14, ERR-7741, ZX-904, SEC-4.1, v2.1, HR-102.
+# including optional parenthesized sub-identifiers, e.g., AC-2, AC-2(3),
+# AC-2(12), SEC-4(a), ISO-27001(A.5), ERR-7741, SEC-4.1, v2.1, HR-102.
 _COMPOUND_IDENTIFIER = re.compile(
     r"(?<![A-Za-z0-9])(?=[A-Za-z0-9.-]*[A-Za-z])(?=[A-Za-z0-9.-]*\d)"
-    r"[A-Za-z]{1,10}[-.]?\d+(?:\.\d+)*(?![A-Za-z0-9(])"
+    r"[A-Za-z]{1,10}[-.]?\d+(?:\.\d+)*"
+    r"(?:\([A-Za-z0-9]{1,6}(?:\.[A-Za-z0-9]{1,4})*\))?"
+    r"(?![A-Za-z0-9(])"
 )
 
 _EXHAUSTIVE_PATTERNS = (
@@ -50,6 +53,74 @@ _EXHAUSTIVE_PATTERNS = (
 def extract_identifiers(text: str) -> set[str]:
     """Extract standalone compound alphanumeric identifiers (lowercased)."""
     return {match.group(0).casefold() for match in _COMPOUND_IDENTIFIER.finditer(text)}
+
+
+_TRAILING_HEADING_TERMINATORS = re.compile(
+    r"^\s*(?:discussion|related\s+controls?|references?|appendix|"
+    r"control\s+enhancements?|notes?)\s*:?",
+    re.IGNORECASE,
+)
+_TRAILING_HEADING_LINE = re.compile(
+    r"^\s*(?:"
+    r"\(\s*[A-Za-z0-9]{1,6}(?:\.[A-Za-z0-9]{1,4})*\s*\)\s+[A-Z]"
+    r"|[A-Za-z]{1,10}[-.]?\d+(?:\.\d+)*(?:\([A-Za-z0-9]{1,6}(?:\.[A-Za-z0-9]{1,4})*\))?\s+[A-Z]"
+    r"|\d+(?:\.\d+)+\s+[A-Z]"
+    r"|(?i:section|clause|article|part|subsection)\s+[A-Za-z0-9.-]+"
+    r").{2,110}$"
+)
+_PAREN_SUB_ID = re.compile(r"\(\s*([A-Za-z0-9]{1,6}(?:\.[A-Za-z0-9]{1,4})*)\s*\)")
+
+
+def extract_orphaned_trailing_heading(text: str) -> str | None:
+    """Return a trailing structured heading line left at the end of a chunk, if any."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return None
+    last = lines[-1]
+    if len(last) < 5 or len(last) > 120:
+        return None
+    if last[-1] in ".!?;,:":
+        return None
+    if _TRAILING_HEADING_TERMINATORS.match(last):
+        return None
+    if not _TRAILING_HEADING_LINE.match(last):
+        return None
+    # Require title-like casing on the first heading token after any marker
+    # (avoid matching ordinary lowercase prose starting with e.g. "(a) the user...").
+    return last
+
+
+def heading_matches_query(heading: str, query: str) -> bool:
+    """Return True when a trailing subsection/enhancement heading matches the query."""
+    if not heading or not query:
+        return False
+
+    h_ids = extract_identifiers(heading)
+    q_ids = extract_identifiers(query)
+    if h_ids and q_ids:
+        # Reject conflicting explicit control/section families (e.g., AC-2(3) vs AU-2(3)).
+        if not (h_ids & q_ids):
+            return False
+        return True
+
+    h_stems = set(content_stems(heading, extra_stopwords=INSTRUCTION_STOPWORDS))
+    q_stems = set(content_stems(query, extra_stopwords=INSTRUCTION_STOPWORDS))
+    overlap = h_stems & q_stems
+    if not overlap:
+        return False
+    required = 1 if len(h_stems) == 1 else 2
+
+    heading_lead = _PAREN_SUB_ID.match(heading)
+    query_subs = {m.group(1).casefold() for m in _PAREN_SUB_ID.finditer(query)}
+    if heading_lead and query_subs:
+        sub_token = heading_lead.group(1).casefold()
+        if sub_token not in query_subs:
+            return False
+        return len(overlap) >= required
+
+    return len(overlap) >= required
 
 
 def is_exhaustive_query(query: str) -> bool:

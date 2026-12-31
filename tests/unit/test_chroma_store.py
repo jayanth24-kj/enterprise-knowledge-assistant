@@ -1507,3 +1507,581 @@ def test_get_authorized_document_chunks_orders_compact_doc_and_enforces_limit(tm
     # Unauthorized caller is rejected.
     with pytest.raises(DocumentAccessDeniedError):
         vector_store.get_authorized_document_chunks("doc-resume", bob)
+
+
+def test_extract_identifiers_recognizes_parenthesized_and_existing_forms():
+    from app.core.text_normalization import extract_identifiers
+
+    assert extract_identifiers("Compare AC-2(3) and AC-2(12) controls.") == {
+        "ac-2(3)",
+        "ac-2(12)",
+    }
+    assert extract_identifiers("See SEC-4(a) and ISO-27001(A.5) for details.") == {
+        "sec-4(a)",
+        "iso-27001(a.5)",
+    }
+    # Existing forms remain unchanged; space before '(' keeps base identifier.
+    assert extract_identifiers(
+        "Review AC-2 (Account Management), REQ-14, SEC-4.1, and v2.1."
+    ) == {"ac-2", "req-14", "sec-4.1", "v2.1"}
+    # Trailing alphanumeric or prose-only words with parens do not match.
+    assert extract_identifiers("Ignore foo(1) and AC-2(3)extra.") == set()
+
+
+def test_contains_standalone_identifier_handles_parenthesized_sub_ids():
+    from app.retrieval.chroma_store import _contains_standalone_identifier
+
+    assert _contains_standalone_identifier("See AC-2(3) Disable Accounts.", "ac-2(3)") is True
+    assert _contains_standalone_identifier("See AC-2(30) instead.", "ac-2(3)") is False
+    assert _contains_standalone_identifier("See AC-2 base control.", "ac-2(3)") is False
+    assert _contains_standalone_identifier("See AC-2(3) enhancement.", "ac-2") is False
+
+
+def test_continuation_crosses_pdf_running_header_and_incomplete_ending():
+    from app.retrieval.chroma_store import (
+        _detect_repeated_edge_lines,
+        _looks_like_continuation,
+    )
+
+    page_1 = (
+        "ACME STANDARD, REV. 2   SECURITY CONTROLS\n"
+        "_________________________________________\n"
+        "CHAPTER THREE   PAGE 12\n"
+        "This publication is available free from https://example.org/doc\n\n"
+        "SC-7 BOUNDARY PROTECTION\n"
+        "Managed interfaces include gateways, routers, or encrypted tunnels implemented within a"
+    )
+    page_2_cont = (
+        "ACME STANDARD, REV. 2   SECURITY CONTROLS\n"
+        "_________________________________________\n"
+        "CHAPTER THREE   PAGE 13\n"
+        "This publication is available free from https://example.org/doc\n\n"
+        "system to control communications at key boundaries."
+    )
+    page_2_new_section = (
+        "ACME STANDARD, REV. 2   SECURITY CONTROLS\n"
+        "_________________________________________\n"
+        "CHAPTER THREE   PAGE 13\n\n"
+        "SC-8 TRANSMISSION CONFIDENTIALITY\n"
+        "Protect transmitted information."
+    )
+    repeated = _detect_repeated_edge_lines([(12, page_1), (13, page_2_cont)])
+
+    assert _looks_like_continuation(page_1, page_2_cont, {"sc-7"}, repeated_lines=repeated) is True
+    assert (
+        _looks_like_continuation(
+            "Complete policy sentence ends properly.",
+            page_2_new_section,
+            {"sc-7"},
+            repeated_lines=repeated,
+        )
+        is False
+    )
+    assert (
+        _looks_like_continuation(
+            "Complete policy sentence ends properly.",
+            "An unrelated paragraph begins here.",
+            {"sc-7"},
+        )
+        is False
+    )
+
+
+def test_expand_authorized_neighbors_respects_max_expansion_and_auth(tmp_path):
+    dim = 4
+
+    class UnitEmbeddings:
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [1.0, 0.0, 0.0, 0.0]
+
+    store = ChromaVectorStore(
+        embedding_provider=UnitEmbeddings(),
+        settings=make_settings(tmp_path, embedding_dimension=dim),
+    )
+    alice = UserPrincipal(user_id="alice")
+    chunks = []
+    specs = [
+        (0, "alice", "AC-2 ACCOUNT MANAGEMENT\na. Define accounts;\nb. Assign managers;"),
+        (1, "alice", "f. Create, enable, modify, disable, and remove accounts;"),
+        (2, "alice", "j. Review accounts for compliance;"),
+        (3, "alice", "k. Change shared authenticators;"),
+        (4, "bob", "l. Secret unauthorized continuation."),
+    ]
+    for idx, owner_id, text in specs:
+        ch = make_chunk(
+            chunk_id=f"c-{idx}",
+            document_id="doc-ctrl",
+            owner_id=owner_id,
+            roles=(),
+            content=text,
+        )
+        ch.metadata["page_number"] = 46
+        ch.metadata["chunk_index"] = idx
+        chunks.append(ch)
+    store.add_chunks(chunks)
+
+    from app.retrieval.chroma_store import RetrievedChunk
+
+    anchor = RetrievedChunk(
+        content=specs[0][2],
+        metadata=chunks[0].metadata,
+        distance=0.1,
+        relevance_score=0.9,
+        cosine_similarity=0.9,
+        score_type="cosine",
+    )
+    expanded = store.expand_authorized_neighbors(
+        "How does AC-2 handle accounts?",
+        [anchor],
+        alice,
+        max_expansion=2,
+        max_total=5,
+    )
+    assert [c.metadata["chunk_id"] for c in expanded] == ["c-0", "c-1", "c-2"]
+    assert all("unauthorized" not in c.content for c in expanded)
+
+
+def test_extract_orphaned_trailing_heading_general_enterprise_patterns():
+    from app.core.text_normalization import (
+        extract_orphaned_trailing_heading,
+        heading_matches_query,
+    )
+
+    h1 = extract_orphaned_trailing_heading(
+        "Related Controls: None.\n(3) ACCOUNT MANAGEMENT | DISABLE ACCOUNTS"
+    )
+    assert h1 == "(3) ACCOUNT MANAGEMENT | DISABLE ACCOUNTS"
+    assert heading_matches_query(h1, "What does AC-2(3) Disable Accounts require?") is True
+    assert heading_matches_query(h1, "What is the travel reimbursement policy?") is False
+
+    h2 = extract_orphaned_trailing_heading("Overview text.\n4.2 Data Retention Policy")
+    assert h2 == "4.2 Data Retention Policy"
+    assert heading_matches_query(h2, "Explain the data retention requirements.") is True
+
+    h3 = extract_orphaned_trailing_heading("Section 7.1 Incident Escalation")
+    assert h3 == "Section 7.1 Incident Escalation"
+
+    # Rejects prose, lowercase list items, and terminators.
+    assert extract_orphaned_trailing_heading("The policy requires annual review.") is None
+    assert extract_orphaned_trailing_heading("(a) the user must re-authenticate") is None
+    assert extract_orphaned_trailing_heading("Related Controls: None.") is None
+    assert extract_orphaned_trailing_heading("Discussion: Additional context") is None
+
+
+def test_expand_orphaned_heading_retrieves_enhancement_body_and_respects_auth(tmp_path):
+    dim = 4
+
+    class UnitEmbeddings:
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [1.0, 0.0, 0.0, 0.0]
+
+    store = ChromaVectorStore(
+        embedding_provider=UnitEmbeddings(),
+        settings=make_settings(tmp_path, embedding_dimension=dim),
+    )
+    alice = UserPrincipal(user_id="alice")
+    specs = [
+        (
+            "p456-1",
+            456,
+            1,
+            "alice",
+            "TABLE C-1: AC-2(3) DISABLE ACCOUNTS S",
+        ),
+        (
+            "p47-4",
+            47,
+            4,
+            "alice",
+            "Related Controls: None.\n(3) ACCOUNT MANAGEMENT | DISABLE ACCOUNTS",
+        ),
+        (
+            "p48-0",
+            48,
+            0,
+            "alice",
+            "ACME STANDARD, REV. 5   CONTROLS\n"
+            "_________________________________\n"
+            "CHAPTER THREE   PAGE 21\n"
+            "(a) Have expired;\n"
+            "(b) Are no longer associated with a user;\n"
+            "(c) Are in violation of organizational policy; or\n"
+            "(d) Have",
+        ),
+        (
+            "p48-1",
+            48,
+            1,
+            "alice",
+            "been inactive for a defined period.",
+        ),
+        (
+            "p48-2",
+            48,
+            2,
+            "bob",
+            "Secret unauthorized continuation.",
+        ),
+    ]
+    chunks = []
+    for cid, page, idx, owner_id, text in specs:
+        ch = make_chunk(
+            chunk_id=cid,
+            document_id="doc-std",
+            owner_id=owner_id,
+            roles=(),
+            content=text,
+        )
+        ch.metadata["page_number"] = page
+        ch.metadata["chunk_index"] = idx
+        chunks.append(ch)
+    store.add_chunks(chunks)
+
+    from app.retrieval.chroma_store import RetrievedChunk
+
+    retrieved = [
+        RetrievedChunk(
+            content=specs[0][4],
+            metadata=chunks[0].metadata,
+            distance=0.2,
+            relevance_score=6.7,
+            score_type="reranker_logit",
+        ),
+        RetrievedChunk(
+            content=specs[1][4],
+            metadata=chunks[1].metadata,
+            distance=0.3,
+            relevance_score=2.0,
+            score_type="reranker_logit",
+        ),
+    ]
+    expanded = store.expand_orphaned_heading_neighbors(
+        "What are the requirements of AC-2(3) Disable Accounts?",
+        retrieved,
+        alice,
+        max_per_anchor=2,
+        max_total=10,
+    )
+    assert [c.metadata["chunk_id"] for c in expanded] == ["p456-1", "p47-4", "p48-0", "p48-1"]
+    assert expanded[2].score_type == "context_continuation"
+    assert all("unauthorized" not in c.content for c in expanded)
+
+    # Unrelated query does not expand orphaned heading.
+    unchanged = store.expand_orphaned_heading_neighbors(
+        "What is the cafeteria allowance?",
+        retrieved,
+        alice,
+        max_per_anchor=2,
+        max_total=10,
+    )
+    assert [c.metadata["chunk_id"] for c in unchanged] == ["p456-1", "p47-4"]
+
+
+def test_summary_table_chunks_are_not_promoted_over_normative_enhancements(tmp_path):
+    dim = 4
+
+    class FlatEmbeddings:
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [1.0, 0.0, 0.0, 0.0]
+
+    class TableFavoringReranker:
+        def score(self, _query, passages):
+            out = []
+            for p in passages:
+                if "TABLE C-1" in p:
+                    out.append(5.2)
+                elif "AC-2(12) ACCOUNT MONITORING" in p:
+                    out.append(1.2)
+                elif "DISABLE ACCOUNTS" in p:
+                    out.append(1.6)
+                else:
+                    out.append(1.8)
+            return out
+
+    store = ChromaVectorStore(
+        embedding_provider=FlatEmbeddings(),
+        settings=make_settings(
+            tmp_path,
+            embedding_dimension=dim,
+            local_reranker_score_threshold=-5.0,
+        ),
+        reranker=TableFavoringReranker(),
+    )
+    alice = UserPrincipal(user_id="alice")
+    docs = [
+        (
+            "table-c1",
+            456,
+            0,
+            "TABLE C-1: ACCESS CONTROL FAMILY\n"
+            "AC-2(1) AUTOMATED ACCOUNT MANAGEMENT S\n"
+            "AC-2(2) TEMPORARY ACCOUNTS S\n"
+            "AC-2(3) DISABLE ACCOUNTS S\n"
+            "AC-2(12) ACCOUNT MONITORING FOR ATYPICAL USAGE O/S",
+        ),
+        (
+            "norm-ac2-3",
+            47,
+            4,
+            "Related Controls: None.\n(3) ACCOUNT MANAGEMENT | DISABLE ACCOUNTS",
+        ),
+        (
+            "norm-ac2-12",
+            49,
+            3,
+            "(12) ACCOUNT MANAGEMENT | ACCOUNT MONITORING FOR ATYPICAL USAGE\n"
+            "(a) Monitor system accounts for atypical usage;",
+        ),
+        (
+            "generic-prose",
+            160,
+            2,
+            "Additional account security measures are applied where needed.",
+        ),
+    ]
+    chunks = []
+    for cid, page, idx, text in docs:
+        ch = make_chunk(
+            chunk_id=cid,
+            document_id="doc-std",
+            owner_id="alice",
+            roles=(),
+            content=text,
+        )
+        ch.metadata["page_number"] = page
+        ch.metadata["chunk_index"] = idx
+        chunks.append(ch)
+    store.add_chunks(chunks)
+
+    # Standalone AC-2(3) prefers normative heading over higher-scored table & prose.
+    ac2_3_hits = store.search("What does AC-2(3) Disable Accounts require?", alice, top_k=4)
+    assert ac2_3_hits[0].metadata["chunk_id"] == "norm-ac2-3"
+    assert ac2_3_hits[-1].metadata["chunk_id"] == "table-c1"
+
+    # Standalone AC-2(12) prefers normative heading over higher-scored table & prose.
+    ac2_12_hits = store.search(
+        "What does AC-2(12) Account Monitoring for Atypical Usage require?",
+        alice,
+        top_k=4,
+    )
+    assert ac2_12_hits[0].metadata["chunk_id"] == "norm-ac2-12"
+    assert ac2_12_hits[-1].metadata["chunk_id"] == "table-c1"
+
+    # Ordinary non-identifier query preserves raw reranker ordering untouched.
+    ordinary_hits = store.search("What additional security measures apply?", alice, top_k=4)
+    assert ordinary_hits[0].metadata["chunk_id"] == "table-c1"
+
+
+def test_orphaned_heading_expansion_advances_past_already_retrieved_body(tmp_path):
+    dim = 4
+
+    class UnitEmbeddings:
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [1.0, 0.0, 0.0, 0.0]
+
+    store = ChromaVectorStore(
+        embedding_provider=UnitEmbeddings(),
+        settings=make_settings(tmp_path, embedding_dimension=dim),
+    )
+    alice = UserPrincipal(user_id="alice")
+    specs = [
+        ("p47-4", 47, 4, "Related Controls: None.\n(3) ACCOUNT MANAGEMENT | DISABLE ACCOUNTS"),
+        ("p47-5", 47, 5, "Disable accounts within a defined period when the accounts:"),
+        (
+            "p48-0",
+            48,
+            0,
+            "ACME STANDARD, REV. 5   CONTROLS\n"
+            "_________________________________\n"
+            "CHAPTER THREE   PAGE 21\n"
+            "(a) Have expired;\n"
+            "(b) Are no longer associated with a user;",
+        ),
+    ]
+    chunks = []
+    for cid, page, idx, text in specs:
+        ch = make_chunk(
+            chunk_id=cid,
+            document_id="doc-std",
+            owner_id="alice",
+            roles=(),
+            content=text,
+        )
+        ch.metadata["page_number"] = page
+        ch.metadata["chunk_index"] = idx
+        chunks.append(ch)
+    store.add_chunks(chunks)
+
+    from app.retrieval.chroma_store import RetrievedChunk
+
+    # Both heading (p47-4) and first body fragment (p47-5) are already in top_k.
+    initial = [
+        RetrievedChunk(
+            content=specs[0][3],
+            metadata=chunks[0].metadata,
+            distance=0.2,
+            relevance_score=1.7,
+            score_type="reranker_logit",
+        ),
+        RetrievedChunk(
+            content=specs[1][3],
+            metadata=chunks[1].metadata,
+            distance=0.2,
+            relevance_score=1.5,
+            score_type="reranker_logit",
+        ),
+    ]
+    expanded = store.expand_orphaned_heading_neighbors(
+        "What does AC-2(3) Disable Accounts require?",
+        initial,
+        alice,
+        max_per_anchor=2,
+        max_total=10,
+    )
+    assert [c.metadata["chunk_id"] for c in expanded] == ["p47-4", "p48-0", "p47-5"]
+
+
+def test_cross_family_parenthesized_identifiers_are_isolated():
+    from app.core.text_normalization import heading_matches_query
+
+    ac2_3_bare = "(3) ACCOUNT MANAGEMENT | DISABLE ACCOUNTS"
+    au2_3_bare = "(3) EVENT LOGGING | CONTENT OF AUDIT RECORDS"
+    ac2_3_explicit = "AC-2(3) DISABLE ACCOUNTS"
+    au2_3_explicit = "AU-2(3) CONTENT OF AUDIT RECORDS"
+
+    # Bare subsection headings require matching sub-token AND title overlap.
+    assert heading_matches_query(ac2_3_bare, "What does AC-2(3) Disable Accounts require?") is True
+    assert heading_matches_query(ac2_3_bare, "What does AU-2(3) require?") is False
+    assert (
+        heading_matches_query(ac2_3_bare, "What does AU-2(3) Content of Audit Records require?")
+        is False
+    )
+    assert (
+        heading_matches_query(au2_3_bare, "What does AU-2(3) Content of Audit Records require?")
+        is True
+    )
+    assert heading_matches_query(au2_3_bare, "What does AC-2(3) Disable Accounts require?") is False
+
+    # Explicit compound-ID headings reject conflicting parent families in both directions.
+    assert (
+        heading_matches_query(ac2_3_explicit, "What does AU-2(3) Disable Accounts require?")
+        is False
+    )
+    assert (
+        heading_matches_query(
+            au2_3_explicit,
+            "What does AC-2(3) Content of Audit Records require?",
+        )
+        is False
+    )
+    assert (
+        heading_matches_query(ac2_3_explicit, "What does AC-2(3) Disable Accounts require?")
+        is True
+    )
+
+
+def test_expand_orphaned_heading_preserves_all_original_candidates(tmp_path):
+    dim = 4
+
+    class UnitEmbeddings:
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [1.0, 0.0, 0.0, 0.0]
+
+    store = ChromaVectorStore(
+        embedding_provider=UnitEmbeddings(),
+        settings=make_settings(tmp_path, embedding_dimension=dim),
+    )
+    alice = UserPrincipal(user_id="alice")
+    stored_specs = [
+        ("orig-0", 1, 0, "Section 1.1 Access Policy\n(3) ACCOUNT MANAGEMENT | DISABLE ACCOUNTS"),
+        ("n-0a", 2, 0, "(a) Have expired;"),
+        ("n-0b", 2, 1, "(b) Are inactive;"),
+        ("orig-1", 10, 0, "Policy Overview\n(3) ACCOUNT MANAGEMENT | DISABLE ACCOUNTS"),
+        ("n-1a", 11, 0, "(a) Review disabled accounts;"),
+        ("orig-2", 20, 0, "Original hit 2."),
+        ("orig-3", 30, 0, "Original hit 3."),
+        ("orig-4", 40, 0, "Original hit 4."),
+    ]
+    chunks = []
+    for cid, page, idx, text in stored_specs:
+        ch = make_chunk(
+            chunk_id=cid,
+            document_id="doc-std",
+            owner_id="alice",
+            roles=(),
+            content=text,
+        )
+        ch.metadata["page_number"] = page
+        ch.metadata["chunk_index"] = idx
+        chunks.append(ch)
+    store.add_chunks(chunks)
+
+    from app.retrieval.chroma_store import RetrievedChunk
+
+    original_ids = {"orig-0", "orig-1", "orig-2", "orig-3", "orig-4"}
+    initial = [
+        RetrievedChunk(
+            content=text,
+            metadata=ch.metadata,
+            distance=0.2,
+            relevance_score=1.5,
+            score_type="reranker_logit",
+        )
+        for (cid, _p, _i, text), ch in zip(stored_specs, chunks, strict=True)
+        if cid in original_ids
+    ]
+    # max_total=7 allows only 2 additional neighbors across the 5 original hits.
+    expanded = store.expand_orphaned_heading_neighbors(
+        "What does AC-2(3) Disable Accounts require?",
+        initial,
+        alice,
+        max_per_anchor=2,
+        max_total=7,
+    )
+    expanded_ids = [c.metadata["chunk_id"] for c in expanded]
+    assert len(expanded_ids) == 7
+    assert len(expanded_ids) == len(set(expanded_ids))
+    # Every original candidate MUST still be present in order.
+    assert [cid for cid in expanded_ids if cid in original_ids] == [
+        "orig-0",
+        "orig-1",
+        "orig-2",
+        "orig-3",
+        "orig-4",
+    ]
+    assert "n-0a" in expanded_ids and "n-0b" in expanded_ids
+    assert "n-1a" not in expanded_ids
+
+
+def test_summary_table_heuristic_distinguishes_inline_references_from_catalog():
+    from app.retrieval.chroma_store import _is_summary_table_chunk
+
+    prose_with_refs = (
+        "Organizations coordinate access reviews with related policy controls. "
+        "See POL-1 for governance, POL-2 for ownership, POL-3 for onboarding, "
+        "and POL-4 for annual review schedules."
+    )
+    catalog_table = (
+        "TABLE C-1: POLICY INDEX\n"
+        "POL-1 GOVERNANCE FRAMEWORK\n"
+        "POL-2 OWNERSHIP MATRIX\n"
+        "POL-3 ONBOARDING RULES\n"
+        "POL-4 ANNUAL REVIEW SCHEDULE"
+    )
+    assert _is_summary_table_chunk(prose_with_refs) is False
+    assert _is_summary_table_chunk(catalog_table) is True

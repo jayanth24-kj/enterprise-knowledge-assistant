@@ -116,7 +116,18 @@ def generate_grounded_answer(
                 "section, include every supported item and nested sub-item "
                 "in the exact order presented across the passages without "
                 "omitting any, and do not add items from unrelated sections "
-                "or outside knowledge."
+                "or outside knowledge. "
+                "Preserve exact section, item, and subsection identifiers as "
+                "written in the passages. Explicitly distinguish base or "
+                "primary requirements from numbered enhancements, sub-controls, "
+                "or extensions. Clearly distinguish normative requirements from "
+                "discussion notes, explanatory text, appendices, and summary "
+                "tables. If a passage is truncated, incomplete, or lists only "
+                "a heading or summary entry without the requirement body, state "
+                "explicitly that the full evidence is missing from the supplied "
+                "passages; never present incomplete evidence as complete and "
+                "never infer missing requirements from headings or summary "
+                "tables."
             ),
         ),
         (

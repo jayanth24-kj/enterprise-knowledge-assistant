@@ -21,6 +21,8 @@ from app.core.text_normalization import (
     INSTRUCTION_STOPWORDS,
     content_stems,
     extract_identifiers,
+    extract_orphaned_trailing_heading,
+    heading_matches_query,
 )
 from app.embeddings.nvidia import EmbeddingError
 from app.ingestion.chunker import DocumentChunk
@@ -62,8 +64,84 @@ _SECTION_END_LINE = re.compile(
     re.IGNORECASE,
 )
 _HEADING_ID_LINE = re.compile(
-    r"^\s*([A-Za-z]{1,10}[-.]?\d+(?:\.\d+)*)(?![A-Za-z0-9(])\s+([A-Z][A-Za-z0-9\s,&/'()-]{2,80})\s*$"
+    r"^\s*([A-Za-z]{1,10}[-.]?\d+(?:\.\d+)*"
+    r"(?:\([A-Za-z0-9]{1,6}(?:\.[A-Za-z0-9]{1,4})*\))?)"
+    r"(?![A-Za-z0-9(])\s+([A-Z][A-Za-z0-9\s,&/'()-]{2,80})\s*$"
 )
+_DIVIDER_LINE = re.compile(r"^[\s_=*~-]{4,}$")
+_PAGE_BANNER_LINE = re.compile(
+    r"^(?:(?:chapter|section|appendix)\s+[a-z0-9ivxlc]+\s+)?page\s+\d+(?:\s+of\s+\d+)?$",
+    re.IGNORECASE,
+)
+_URL_BANNER_LINE = re.compile(
+    r"^(?:this\s+publication\s+is\s+available|https?://|doi\s*:)",
+    re.IGNORECASE,
+)
+_INCOMPLETE_ENDING_WORDS = frozenset({
+    "a", "an", "the", "of", "to", "in", "on", "at", "by", "for", "from",
+    "with", "without", "as", "and", "or", "but", "into", "within",
+    "through", "between", "under", "over", "that", "which", "who",
+    "whose", "such", "including", "their", "its", "is", "are", "was",
+    "were", "be", "been", "being", "may", "must", "shall", "should",
+    "will", "would", "can", "could",
+})
+
+
+def _normalize_edge_line(line: str) -> str:
+    return " ".join(line.split()).casefold()
+
+
+def _is_running_edge_line(line: str, repeated_lines: frozenset[str]) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return True
+    if _normalize_edge_line(stripped) in repeated_lines:
+        return True
+    if _DIVIDER_LINE.match(stripped):
+        return True
+    if _PAGE_BANNER_LINE.match(stripped):
+        return True
+    if _URL_BANNER_LINE.match(stripped):
+        return True
+    if re.search(r"\s{3,}", stripped):
+        alpha = [ch for ch in stripped if ch.isalpha()]
+        if alpha and sum(ch.isupper() for ch in alpha) / len(alpha) >= 0.85:
+            return True
+    return False
+
+
+def _strip_running_headers(text: str, repeated_lines: frozenset[str] = frozenset()) -> str:
+    lines = text.splitlines()
+    start = 0
+    while start < len(lines) and _is_running_edge_line(lines[start], repeated_lines):
+        start += 1
+    end = len(lines)
+    while end > start and _is_running_edge_line(lines[end - 1], repeated_lines):
+        end -= 1
+    return "\n".join(lines[start:end])
+
+
+def _detect_repeated_edge_lines(page_texts: list[tuple[int | None, str]]) -> frozenset[str]:
+    """Identify header/footer lines repeated across two or more distinct pages."""
+    line_pages: dict[str, set[int]] = {}
+    for page, text in page_texts:
+        if page is None:
+            continue
+        non_empty = [line.strip() for line in text.splitlines() if line.strip()]
+        edge_lines = non_empty[:5] + (non_empty[-3:] if len(non_empty) > 5 else [])
+        for line in edge_lines:
+            norm = _normalize_edge_line(line)
+            if len(norm) >= 6:
+                line_pages.setdefault(norm, set()).add(page)
+    return frozenset(line for line, pages in line_pages.items() if len(pages) >= 2)
+
+
+def _ends_with_incomplete_word(text: str) -> bool:
+    stripped = text.rstrip()
+    if not stripped or stripped[-1] in ".!?":
+        return False
+    match = re.search(r"\b([A-Za-z]+)$", stripped)
+    return bool(match and match.group(1).casefold() in _INCOMPLETE_ENDING_WORDS)
 
 
 def _retrieval_stems(text: str) -> set[str]:
@@ -78,26 +156,69 @@ def _contains_standalone_identifier(text: str, identifier: str) -> bool:
     return bool(pattern.search(text))
 
 
+_TABLE_ID_ROW = re.compile(
+    r"^\s*[A-Za-z]{1,10}[-.]?\d+(?:\.\d+)*"
+    r"(?:\([A-Za-z0-9]{1,6}(?:\.[A-Za-z0-9]{1,4})*\))?\s+[A-Z]",
+)
+_TABLE_HEADER_LINE = re.compile(
+    r"(?im)^\s*(?:table\s+[A-Z0-9.-]+:|control\s+number\b|table\s+of\s+contents\b)",
+)
+_SUBSECTION_HEADING_LINE = re.compile(
+    r"^\s*\(\s*([A-Za-z0-9]{1,6}(?:\.[A-Za-z0-9]{1,4})*)\s*\)\s+"
+    r"([A-Z][A-Za-z0-9\s,&/'()|-]{2,110})\s*$"
+)
+_PAREN_TOKEN = re.compile(r"\(([A-Za-z0-9]{1,6}(?:\.[A-Za-z0-9]{1,4})*)\)")
+
+
+def _is_summary_table_chunk(doc: str) -> bool:
+    """Return True for dense index/summary-table chunks listing multiple control IDs."""
+    id_rows = sum(1 for line in doc.splitlines() if _TABLE_ID_ROW.match(line))
+    if id_rows >= 4:
+        return True
+    return bool(_TABLE_HEADER_LINE.search(doc)) and id_rows >= 2
+
+
 def _has_identifier_heading(
     doc: str,
     query_identifiers: set[str],
     query_stems: set[str],
 ) -> bool:
-    """Return True if doc contains a heading line starting with a query identifier."""
-    if not query_identifiers:
+    """Return True if doc contains a normative heading matching a query identifier."""
+    if not query_identifiers or _is_summary_table_chunk(doc):
         return False
+
+    query_sub_tokens = {
+        match.group(1).casefold()
+        for ident in query_identifiers
+        for match in _PAREN_TOKEN.finditer(ident)
+    }
+
     for line in doc.splitlines():
         match = _HEADING_ID_LINE.match(line)
-        if not match:
+        if match:
+            heading_id = match.group(1).casefold()
+            if heading_id in query_identifiers:
+                if not query_stems:
+                    return True
+                heading_stems = _retrieval_stems(match.group(2))
+                if heading_stems & query_stems:
+                    return True
             continue
-        heading_id = match.group(1).casefold()
-        if heading_id not in query_identifiers:
-            continue
-        if not query_stems:
-            return True
-        heading_stems = _retrieval_stems(match.group(2))
-        if heading_stems & query_stems:
-            return True
+
+        if query_sub_tokens:
+            sub_match = _SUBSECTION_HEADING_LINE.match(line)
+            if not sub_match:
+                continue
+            if sub_match.group(1).casefold() not in query_sub_tokens:
+                continue
+            if not query_stems:
+                return True
+            heading_stems = _retrieval_stems(sub_match.group(2))
+            overlap = heading_stems & query_stems
+            required = 1 if len(heading_stems) <= 1 else 2
+            if len(overlap) >= required:
+                return True
+
     return False
 
 
@@ -132,22 +253,31 @@ def _looks_like_continuation(
     prev_text: str,
     next_text: str,
     anchor_identifiers: set[str],
+    *,
+    repeated_lines: frozenset[str] = frozenset(),
 ) -> bool:
     """Heuristic check for whether next_text continues a list/section from prev_text."""
-    if _has_section_end_after_list(prev_text):
+    clean_prev = _strip_running_headers(prev_text, repeated_lines)
+    clean_next = _strip_running_headers(next_text, repeated_lines)
+    if not clean_prev or not clean_next:
         return False
-    if _starts_new_section(next_text, anchor_identifiers):
+    if _has_section_end_after_list(clean_prev):
+        return False
+    if _starts_new_section(clean_next, anchor_identifiers):
         return False
 
-    next_has_list = any(_LIST_MARKER_LINE.match(line) for line in next_text.splitlines())
+    next_has_list = any(_LIST_MARKER_LINE.match(line) for line in clean_next.splitlines())
     if next_has_list:
         return True
 
-    stripped_prev = prev_text.rstrip()
+    stripped_prev = clean_prev.rstrip()
     if stripped_prev and stripped_prev[-1] in ";,:":
         return True
 
-    stripped_next = next_text.lstrip()
+    if _ends_with_incomplete_word(clean_prev):
+        return True
+
+    stripped_next = clean_next.lstrip()
     if stripped_next and stripped_next[0].islower():
         return True
 
@@ -1130,19 +1260,23 @@ class ChromaVectorStore:
                         score = float(reranker_score)
                         raw_scores.append(score)
                         if score >= self.settings.local_reranker_score_threshold:
-                            heading_match = (
-                                1
+                            if query_identifiers:
                                 if _has_identifier_heading(
                                     chunk.content,
                                     query_identifiers,
                                     query_stems,
-                                )
-                                else 0
-                            )
+                                ):
+                                    heading_priority = 2
+                                elif _is_summary_table_chunk(chunk.content):
+                                    heading_priority = 0
+                                else:
+                                    heading_priority = 1
+                            else:
+                                heading_priority = 0
                             cosine_sim = max(0.0, min(1.0, 1.0 - chunk.distance))
                             ranked.append(
                                 (
-                                    heading_match,
+                                    heading_priority,
                                     score,
                                     replace(
                                         chunk,
@@ -1168,7 +1302,7 @@ class ChromaVectorStore:
                         sum(score < 0 for score in raw_scores),
                         f"{ranked[0][1]:.4f}" if ranked else "none",
                         self.settings.local_reranker_score_threshold,
-                        sum(item[0] for item in ranked),
+                        sum(item[0] == 2 for item in ranked),
                     )
                 except RerankerError as exc:
                     logging.getLogger(__name__).warning(
@@ -1314,6 +1448,9 @@ class ChromaVectorStore:
             neighbors[(page_key, c_idx)] = (content, _sanitize_metadata(metadata))
 
         anchor_identifiers = extract_identifiers(query)
+        repeated_lines = _detect_repeated_edge_lines(
+            [(page_key, content) for (page_key, _idx), (content, _meta) in neighbors.items()]
+        )
         existing_by_id = {
             ch.metadata.get("chunk_id"): ch
             for ch in chunks
@@ -1338,7 +1475,12 @@ class ChromaVectorStore:
 
             next_text, next_meta = neighbors[next_key]
             next_id = next_meta.get("chunk_id")
-            if not _looks_like_continuation(curr_text, next_text, anchor_identifiers):
+            if not _looks_like_continuation(
+                curr_text,
+                next_text,
+                anchor_identifiers,
+                repeated_lines=repeated_lines,
+            ):
                 break
 
             if next_id in existing_by_id:
@@ -1377,6 +1519,188 @@ class ChromaVectorStore:
             )
 
         return expanded
+
+    def expand_orphaned_heading_neighbors(
+        self,
+        query: str,
+        chunks: list[RetrievedChunk],
+        principal: UserPrincipal,
+        *,
+        max_per_anchor: int = 2,
+        max_total: int = 10,
+    ) -> list[RetrievedChunk]:
+        """Pull authorized body chunks following any matching orphaned trailing heading."""
+        if (
+            not chunks
+            or not isinstance(principal, UserPrincipal)
+            or not principal.is_authenticated
+            or not callable(getattr(self.collection, "get", None))
+            or max_per_anchor <= 0
+            or len(chunks) >= max_total
+        ):
+            return chunks
+
+        permitted_conditions = [
+            {"owner_id": {"$eq": principal.user_id}},
+            {"classification": {"$eq": "public"}},
+        ]
+        permitted_conditions.extend(
+            {
+                (
+                    "allowed_role_"
+                    + hashlib.sha256(role.strip().lower().encode("utf-8")).hexdigest()[:24]
+                ): {"$eq": True}
+            }
+            for role in principal.roles
+            if isinstance(role, str) and role.strip()
+        )
+
+        seen_ids = {
+            ch.metadata.get("chunk_id")
+            for ch in chunks
+            if isinstance(ch.metadata.get("chunk_id"), str)
+        }
+        expansion_budget = max(0, max_total - len(chunks))
+        neighbors_by_anchor: dict[int, list[RetrievedChunk]] = {}
+        total_added = 0
+
+        for anchor_pos, anchor in enumerate(chunks):
+            if total_added >= expansion_budget:
+                break
+
+            heading = extract_orphaned_trailing_heading(_strip_running_headers(anchor.content))
+            if not heading or not heading_matches_query(heading, query):
+                continue
+
+            anchor_meta = anchor.metadata
+            doc_id = anchor_meta.get("document_id")
+            anchor_index = anchor_meta.get("chunk_index")
+            anchor_page = anchor_meta.get("page_number")
+            if (
+                not isinstance(doc_id, str)
+                or not doc_id.strip()
+                or isinstance(anchor_index, bool)
+                or not isinstance(anchor_index, int)
+                or anchor_index < 0
+            ):
+                continue
+
+            conditions: list[dict] = [
+                {"document_id": {"$eq": doc_id}},
+                {"access_policy_configured": {"$eq": True}},
+                {"$or": permitted_conditions},
+            ]
+            has_page = not isinstance(anchor_page, bool) and isinstance(anchor_page, int)
+            if has_page:
+                conditions.append(
+                    {"page_number": {"$in": [anchor_page, anchor_page + 1, anchor_page + 2]}}
+                )
+
+            raw = self.collection.get(
+                where={"$and": conditions},
+                include=["documents", "metadatas"],
+            )
+            raw_ids = raw.get("ids") or []
+            raw_docs = raw.get("documents") or []
+            raw_metas = raw.get("metadatas") or []
+
+            neighbors: dict[tuple[int | None, int], tuple[str, dict]] = {}
+            for record_id, content, metadata in zip(raw_ids, raw_docs, raw_metas, strict=True):
+                if (
+                    not isinstance(record_id, str)
+                    or not isinstance(content, str)
+                    or not isinstance(metadata, dict)
+                    or metadata.get("document_id") != doc_id
+                    or metadata.get("chunk_id") != record_id
+                ):
+                    continue
+                if not authorize_document(metadata, principal).allowed:
+                    continue
+                c_idx = metadata.get("chunk_index")
+                c_page = metadata.get("page_number")
+                if isinstance(c_idx, bool) or not isinstance(c_idx, int) or c_idx < 0:
+                    continue
+                page_key = (
+                    c_page
+                    if (not isinstance(c_page, bool) and isinstance(c_page, int) and c_page >= 1)
+                    else None
+                )
+                neighbors[(page_key, c_idx)] = (content, _sanitize_metadata(metadata))
+
+            repeated_lines = _detect_repeated_edge_lines(
+                [(pk, txt) for (pk, _idx), (txt, _meta) in neighbors.items()]
+            )
+            curr_page = anchor_page if has_page else None
+            curr_index = anchor_index
+            curr_text = anchor.content
+            added_for_anchor = 0
+            anchor_budget = min(max_per_anchor, expansion_budget - total_added)
+            steps = 0
+            max_steps = anchor_budget + 2
+            anchor_neighbors: list[RetrievedChunk] = []
+
+            while added_for_anchor < anchor_budget and steps < max_steps:
+                steps += 1
+                next_key = None
+                if (curr_page, curr_index + 1) in neighbors:
+                    next_key = (curr_page, curr_index + 1)
+                elif curr_page is not None and (curr_page + 1, 0) in neighbors:
+                    next_key = (curr_page + 1, 0)
+                if next_key is None:
+                    break
+
+                next_text, next_meta = neighbors[next_key]
+                next_id = next_meta.get("chunk_id")
+                clean_next = _strip_running_headers(next_text, repeated_lines)
+                if not clean_next:
+                    break
+
+                if steps == 1:
+                    # Immediate body after an orphaned heading must not start another section.
+                    if _starts_new_section(clean_next, set()):
+                        break
+                elif not _looks_like_continuation(
+                    curr_text,
+                    next_text,
+                    set(),
+                    repeated_lines=repeated_lines,
+                ):
+                    break
+
+                if next_id not in seen_ids:
+                    anchor_neighbors.append(
+                        RetrievedChunk(
+                            content=next_text,
+                            metadata=next_meta,
+                            distance=1.0,
+                            relevance_score=0.0,
+                            cosine_similarity=None,
+                            score_type="context_continuation",
+                        )
+                    )
+                    seen_ids.add(next_id)
+                    added_for_anchor += 1
+                    total_added += 1
+
+                curr_page, curr_index = next_key
+                curr_text = next_text
+
+            if anchor_neighbors:
+                neighbors_by_anchor[anchor_pos] = anchor_neighbors
+
+        result: list[RetrievedChunk] = []
+        for anchor_pos, anchor in enumerate(chunks):
+            result.append(anchor)
+            result.extend(neighbors_by_anchor.get(anchor_pos, ()))
+
+        if total_added:
+            logging.getLogger(__name__).info(
+                "RAG orphaned heading expansion: added_neighbors=%d total_chunks=%d",
+                total_added,
+                len(result),
+            )
+
+        return result
 
     def list_documents(self, principal) -> list[dict]:
         """Return only documents whose every chunk is authorized."""

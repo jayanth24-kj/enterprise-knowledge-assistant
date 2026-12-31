@@ -150,3 +150,76 @@ def test_model_failure_is_wrapped():
             [make_chunk()],
             FailingModel(),
         )
+
+
+def test_system_prompt_distinguishes_base_requirements_enhancements_and_summaries():
+    model = FakeModel("Base requirement AC-2(a) [S1]. AC-2(3) body is missing from [S2].")
+    base_chunk = RetrievedChunk(
+        content="AC-2 ACCOUNT MANAGEMENT\na. Define account types.",
+        metadata={
+            "document_id": "doc-nist",
+            "source": "NIST.SP.800-53r5.pdf",
+            "file_type": "pdf",
+            "chunk_id": "c-1",
+            "page_number": 46,
+        },
+        distance=0.2,
+        relevance_score=1.5,
+    )
+    summary_chunk = RetrievedChunk(
+        content="TABLE C-1: AC-2(3) DISABLE ACCOUNTS S",
+        metadata={
+            "document_id": "doc-nist",
+            "source": "NIST.SP.800-53r5.pdf",
+            "file_type": "pdf",
+            "chunk_id": "c-2",
+            "page_number": 456,
+        },
+        distance=0.3,
+        relevance_score=2.0,
+    )
+
+    answer, sources = generate_grounded_answer(
+        "Compare AC-2 base requirements and AC-2(3).",
+        [base_chunk, summary_chunk],
+        model,
+    )
+
+    system_prompt = model.messages[0][1].lower()
+    assert "exact section, item, and subsection identifiers" in system_prompt
+    assert "distinguish base or primary requirements from numbered enhancements" in system_prompt
+    assert "discussion notes" in system_prompt
+    assert "appendices" in system_prompt
+    assert "summary tables" in system_prompt
+    assert "never present incomplete evidence as complete" in system_prompt
+    assert "never infer missing requirements from headings or summary tables" in system_prompt
+    assert [s["source_id"] for s in sources] == ["S1", "S2"]
+    assert "[S1]" in answer
+    assert "[S2]" in answer
+
+
+def test_incomplete_passage_prompt_instructs_explicit_missing_evidence_disclosure():
+    model = FakeModel("Full requirement body for AC-2(3) is not present in [S1].")
+    truncated_chunk = RetrievedChunk(
+        content="(3) ACCOUNT MANAGEMENT | DISABLE ACCOUNTS",
+        metadata={
+            "document_id": "doc-nist",
+            "source": "NIST.SP.800-53r5.pdf",
+            "file_type": "pdf",
+            "chunk_id": "c-3",
+            "page_number": 47,
+        },
+        distance=0.25,
+        relevance_score=2.0,
+    )
+
+    answer, _sources = generate_grounded_answer(
+        "What does AC-2(3) require?",
+        [truncated_chunk],
+        model,
+    )
+
+    system_prompt = model.messages[0][1].lower()
+    assert "truncated, incomplete, or lists only a heading or summary entry" in system_prompt
+    assert "full evidence is missing from the supplied passages" in system_prompt
+    assert "[S1]" in answer

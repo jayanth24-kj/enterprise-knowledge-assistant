@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 
 from app.core.config import Settings, get_settings
+from app.core.text_normalization import extract_orphaned_trailing_heading
 from app.ingestion.loader import LoadedDocument
 
 
@@ -88,16 +89,33 @@ def iter_document_chunks(
     if overlap < 0 or overlap >= chunk_size:
         raise ValueError("chunk_overlap must be smaller than chunk_size.")
 
+    previous_doc_id: str | None = None
+    pending_heading: str | None = None
+
     for document in documents:
         if not document.content or not document.content.strip():
             continue
+
+        doc_id = str(document.metadata.get("document_id", ""))
+        if doc_id != previous_doc_id:
+            pending_heading = None
 
         # Count in a first pass to preserve existing chunk_count metadata.
         piece_count = sum(1 for _ in _iter_split_text(document.content, chunk_size, overlap))
 
         metadata_base = dict(document.metadata)
+        last_piece = ""
 
         for index, piece in enumerate(_iter_split_text(document.content, chunk_size, overlap)):
+            last_piece = piece
+            if index == 0 and pending_heading:
+                first_line = next(
+                    (line.strip() for line in piece.splitlines() if line.strip()),
+                    "",
+                )
+                if not extract_orphaned_trailing_heading(first_line):
+                    piece = f"{pending_heading}\n{piece}"
+
             metadata = dict(metadata_base)
 
             identity = "|".join(
@@ -119,6 +137,9 @@ def iter_document_chunks(
             )
 
             yield DocumentChunk(content=piece, metadata=metadata)
+
+        pending_heading = extract_orphaned_trailing_heading(last_piece)
+        previous_doc_id = doc_id
 
 
 def chunk_documents(

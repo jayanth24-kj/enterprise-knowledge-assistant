@@ -1,14 +1,65 @@
 ﻿"""LangGraph workflow for secure, evidence-grounded RAG answering."""
 
+import re
 from collections.abc import Callable
 from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from app.core.text_normalization import is_exhaustive_query
-from app.retrieval.chroma_store import RetrievedChunk
+from app.core.text_normalization import (
+    INSTRUCTION_STOPWORDS,
+    content_stems,
+    extract_identifiers,
+    extract_orphaned_trailing_heading,
+    heading_matches_query,
+    is_exhaustive_query,
+)
+from app.retrieval.chroma_store import RetrievedChunk, _has_identifier_heading
 from app.services.rag_service import INSUFFICIENT_EVIDENCE_MARKER
 from app.tools.langchain_tools import create_document_tools
+
+_BROAD_SCOPED_PATTERNS = (
+    re.compile(
+        r"\b(?:summari[sz]e|summary|overview|key\s+points?|highlights?|outline|"
+        r"qualifications?|background)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:list|describe|explain|outline|give|provide|show|include|tell|extract|"
+        r"what\s+are|what\s+is)\b.+\b(?:and|&)\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _is_broad_scoped_query(query: str) -> bool:
+    """Return True when a query requests a broad or multi-section document view."""
+    if not isinstance(query, str) or not query.strip():
+        return False
+    return is_exhaustive_query(query) or any(
+        pattern.search(query) for pattern in _BROAD_SCOPED_PATTERNS
+    )
+
+
+def _has_matching_identifier_anchor(query: str, chunks: list[RetrievedChunk]) -> bool:
+    """Return True when the top chunk has a standalone heading matching query IDs."""
+    identifiers = extract_identifiers(query)
+    if not identifiers or not chunks:
+        return False
+    top_content = getattr(chunks[0], "content", "")
+    if not isinstance(top_content, str) or not top_content.strip():
+        return False
+    query_stems = set(content_stems(query, extra_stopwords=INSTRUCTION_STOPWORDS))
+    return _has_identifier_heading(top_content, identifiers, query_stems)
+
+
+def _has_orphaned_heading_candidate(query: str, chunks: list[RetrievedChunk]) -> bool:
+    """Return True when any retrieved chunk ends with a heading matching the query."""
+    for chunk in chunks:
+        heading = extract_orphaned_trailing_heading(getattr(chunk, "content", ""))
+        if heading and heading_matches_query(heading, query):
+            return True
+    return False
 
 
 class RAGWorkflowState(TypedDict, total=False):
@@ -61,29 +112,52 @@ def execute_rag_workflow(
             tool_input["document_id"] = scoped_doc_id
 
         chunks = search_tool.invoke(tool_input)
-        if (
-            not chunks
-            and scoped_doc_id is not None
+        can_load_compact = (
+            scoped_doc_id is not None
             and callable(getattr(retrieval_service, "get_authorized_document_chunks", None))
+        )
+        if can_load_compact and (
+            not chunks
+            or (_is_broad_scoped_query(state["query"]) and len(chunks) < state["top_k"])
         ):
-            # For an explicitly selected compact authorized document (e.g., a
-            # 1-3 page resume or memo), pass its authorized chunks directly so
-            # document-level questions can be answered while the LLM still
-            # abstains on unsupported questions.
-            chunks = retrieval_service.get_authorized_document_chunks(
+            # For an explicitly selected compact authorized document (<= 10
+            # chunks), load its complete authorized chunks when retrieval is
+            # empty or returns partial hits for a broad, multi-section question.
+            # Long documents return [] here, preserving the retrieved hits.
+            compact_chunks = retrieval_service.get_authorized_document_chunks(
                 scoped_doc_id,
                 state["principal"],
             )
+            if compact_chunks:
+                chunks = compact_chunks
         elif (
             chunks
-            and is_exhaustive_query(state["query"])
             and callable(getattr(retrieval_service, "expand_authorized_neighbors", None))
         ):
-            chunks = retrieval_service.expand_authorized_neighbors(
-                state["query"],
-                chunks,
-                state["principal"],
-            )
+            if is_exhaustive_query(state["query"]):
+                chunks = retrieval_service.expand_authorized_neighbors(
+                    state["query"],
+                    chunks,
+                    state["principal"],
+                )
+            elif _has_matching_identifier_anchor(state["query"], chunks):
+                chunks = retrieval_service.expand_authorized_neighbors(
+                    state["query"],
+                    chunks,
+                    state["principal"],
+                    max_expansion=2,
+                )
+            if _has_orphaned_heading_candidate(state["query"], chunks) and callable(
+                getattr(retrieval_service, "expand_orphaned_heading_neighbors", None)
+            ):
+                expanded = retrieval_service.expand_orphaned_heading_neighbors(
+                    state["query"],
+                    chunks,
+                    state["principal"],
+                    max_per_anchor=2,
+                )
+                if isinstance(expanded, list):
+                    chunks = expanded
         return {"chunks": chunks}
 
     def route_on_evidence(state: RAGWorkflowState) -> str:
