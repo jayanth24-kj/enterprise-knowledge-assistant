@@ -22,7 +22,7 @@ export default defineConfig({
     }
   ],
   webServer: {
-    command: "npm.cmd run dev -- --host localhost --port 5173",
+    command: `${process.platform === "win32" ? "npm.cmd" : "npm"} run dev -- --host localhost --port 5173`,
     url: "http://localhost:5173",
     reuseExistingServer: !process.env.CI,
     timeout: 60000
