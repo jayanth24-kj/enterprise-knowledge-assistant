@@ -36,9 +36,11 @@ Rules:
   - Currency name or unit alone (dollars, rupees, euros, pounds) must use value_type "text".
   - Do not classify a numeric amount as "currency" merely because its source
   includes a currency word.
-- Use value_type "number" for counts, limits, thresholds, scores, and
-  single-number durations/intervals (e.g. years, days, minutes, retries),
-  and "text" for schedules, regions, names, or multi-part descriptions.
+- Use value_type "number" for counts, limits, thresholds, scores, page
+  numbers, and single-number durations/intervals (e.g. years, days, minutes,
+  retries), and "text" for schedules, regions, names, requirements, or
+  multi-part descriptions.
+- Keep each field's aliases list concise (at most 8-10 distinct phrases).
 - Do not invent document values or claim that information exists.
 - Do not include Markdown fences or explanatory prose.
 """
@@ -97,7 +99,31 @@ def generate_extraction_fields(
         if not isinstance(raw_fields, list) or not 1 <= len(raw_fields) <= 20:
             raise ExtractionSchemaGenerationError("Invalid number of fields.")
 
-        fields = [ExtractionField.model_validate(item) for item in raw_fields]
+        sanitized_fields = []
+        for item in raw_fields:
+            if not isinstance(item, dict):
+                raise ExtractionSchemaGenerationError("Invalid field definition.")
+            cleaned_item = dict(item)
+            raw_aliases = cleaned_item.get("aliases")
+            if isinstance(raw_aliases, list):
+                deduped = []
+                seen_aliases = set()
+                for alias in raw_aliases:
+                    if not isinstance(alias, str):
+                        continue
+                    norm_alias = alias.strip()
+                    if not norm_alias or len(norm_alias) > 80:
+                        continue
+                    key = norm_alias.casefold()
+                    if key not in seen_aliases:
+                        seen_aliases.add(key)
+                        deduped.append(norm_alias)
+                    if len(deduped) >= 10:
+                        break
+                cleaned_item["aliases"] = deduped
+            sanitized_fields.append(cleaned_item)
+
+        fields = [ExtractionField.model_validate(item) for item in sanitized_fields]
         names = [field.name.casefold() for field in fields]
         if len(names) != len(set(names)):
             raise ExtractionSchemaGenerationError("Duplicate field names.")

@@ -3,6 +3,7 @@
 import logging
 import re
 
+from app.core.text_normalization import extract_identifiers
 from app.schemas.extraction import ExtractionField, ExtractionRequest
 from app.services.llm_extraction import ExtractionModelError, extract_field_with_llm
 from app.services.structured_extraction import extract_structured_fields
@@ -11,8 +12,10 @@ logger = logging.getLogger(__name__)
 
 
 def _normalize_term(value: str) -> str:
-    """Normalize identifiers (snake_case/kebab-case) and whitespace for search."""
-    spaced = re.sub(r"[_-]+", " ", value)
+    """Normalize snake_case and plain hyphens while preserving compound IDs (e.g., AC-2)."""
+    spaced = value.replace("_", " ")
+    # Only replace hyphens that are NOT joining a letter prefix to a numeric ID.
+    spaced = re.sub(r"(?<![A-Za-z])-|-(?!\d)", " ", spaced)
     return " ".join(spaced.split())
 
 
@@ -77,6 +80,72 @@ def search_authorized_documents(
     return retrieval_service.search(query.strip(), principal, top_k)
 
 
+def _has_matching_id_heading(content: str, identifiers: set[str]) -> bool:
+    """Return True if content contains a heading line starting with one of identifiers."""
+    for line in content.splitlines():
+        match = re.match(
+            r"^\s*([A-Za-z]{1,10}[-.]?\d+(?:\.\d+)*)(?![A-Za-z0-9(])\s+[A-Z]",
+            line,
+        )
+        if match and match.group(1).casefold() in identifiers:
+            return True
+    return False
+
+
+def _retrieve_section_scoped_chunks(
+    query: str,
+    principal,
+    retrieval_service,
+    top_k: int,
+) -> list:
+    """Retrieve and expand authorized chunks scoped to requested compound identifier(s)."""
+    identifiers = extract_identifiers(query)
+    if not identifiers:
+        return []
+
+    anchor_candidates = search_authorized_documents(
+        query,
+        principal,
+        retrieval_service,
+        max(top_k, 5),
+    )
+    if not anchor_candidates:
+        return []
+
+    heading_anchors = [
+        ch
+        for ch in anchor_candidates
+        if _has_matching_id_heading(getattr(ch, "content", ""), identifiers)
+    ]
+    if not heading_anchors:
+        return []
+
+    # Expand contiguous continuation chunks for each matching section anchor
+    # (preserving cross-document conflicts if two documents define the same ID).
+    scoped: list = []
+    seen_ids: set[tuple[str, str]] = set()
+    expand_fn = getattr(retrieval_service, "expand_authorized_neighbors", None)
+
+    for anchor in heading_anchors:
+        if callable(expand_fn):
+            expanded = expand_fn(query, [anchor], principal)
+        else:
+            expanded = [anchor]
+        anchor_doc_id = str(getattr(anchor, "metadata", {}).get("document_id", ""))
+        for ch in expanded:
+            meta = getattr(ch, "metadata", {})
+            doc_id = str(meta.get("document_id", ""))
+            chunk_id = str(meta.get("chunk_id", ""))
+            if doc_id != anchor_doc_id:
+                continue
+            key = (doc_id, chunk_id)
+            if key not in seen_ids:
+                seen_ids.add(key)
+                scoped.append(ch)
+
+    return scoped
+
+
 def extract_authorized_document_fields(
     query: str,
     fields: list[ExtractionField],
@@ -105,6 +174,13 @@ def extract_authorized_document_fields(
         and settings.llm_external_data_enabled
     )
 
+    scoped_chunks = _retrieve_section_scoped_chunks(
+        query,
+        principal,
+        retrieval_service,
+        top_k,
+    )
+
     field_chunks = {}
     model_candidates = {}
     llm_assistance_statuses = {}
@@ -113,16 +189,19 @@ def extract_authorized_document_fields(
     model_unavailable = False
 
     for field_index, field in enumerate(fields):
-        retrieval_query = build_retrieval_query(field, query)
-        if not retrieval_query:
-            raise ValueError(f"Field {field.name!r} has no searchable description.")
+        if scoped_chunks:
+            chunks = list(scoped_chunks)
+        else:
+            retrieval_query = build_retrieval_query(field, query)
+            if not retrieval_query:
+                raise ValueError(f"Field {field.name!r} has no searchable description.")
 
-        chunks = search_authorized_documents(
-            retrieval_query,
-            principal,
-            retrieval_service,
-            top_k,
-        )
+            chunks = search_authorized_documents(
+                retrieval_query,
+                principal,
+                retrieval_service,
+                top_k,
+            )
         field_chunks[field.name] = chunks
 
         for chunk in chunks:

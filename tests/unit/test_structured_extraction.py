@@ -1074,3 +1074,176 @@ def test_shared_stemmer_does_not_collapse_unit_onto_united():
     from app.core.text_normalization import stem_word
 
     assert stem_word("unit") != stem_word("united")
+
+
+def _make_paged_chunk(content, doc_id="doc-policy", source="policy.pdf", page=46, idx=0, score=0.9):
+    return SimpleNamespace(
+        content=content,
+        metadata={
+            "document_id": doc_id,
+            "source": source,
+            "file_type": "pdf",
+            "chunk_id": f"{doc_id}-p{page}-c{idx}",
+            "page_number": page,
+            "chunk_index": idx,
+        },
+        relevance_score=score,
+    )
+
+
+def _synthetic_outline_chunks():
+    c0 = _make_paged_chunk(
+        "SAMPLE ENTERPRISE STANDARD\n"
+        "This publication is available at: https://doi.org/10.6028/SAMPLE.STD.2026\n"
+        "POL-7 ACCESS MANAGEMENT\n"
+        "Control:\n"
+        "a. Define and document allowed and prohibited account types;\n"
+        "b. Assign account managers;\n"
+        "c. Require defined prerequisites for group and role membership;\n"
+        "d. Specify:\n"
+        "1. Authorized users of the system;\n"
+        "2. Group and role membership; and\n"
+        "3. Access authorizations for each account;",
+        page=46,
+        idx=0,
+        score=-1.5,
+    )
+    c1 = _make_paged_chunk(
+        "3. Access authorizations for each account;\n"
+        "e. Require approvals for account creation requests;\n"
+        "f. Create, enable, modify, disable, and remove accounts;\n"
+        "g. Monitor the use of accounts;\n"
+        "h. Notify account managers within:\n"
+        "1. Defined period when accounts are no longer required;\n"
+        "2. Defined period when users are terminated or transferred; and\n"
+        "3. Defined period when usage or need-to-know changes;\n"
+        "i. Authorize access to the system based on:\n"
+        "1. A valid access authorization;\n"
+        "2. Intended system usage; and",
+        page=46,
+        idx=1,
+        score=0.0,
+    )
+    c2 = _make_paged_chunk(
+        "2. Intended system usage; and\n"
+        "3. Defined attributes for each account;\n"
+        "j. Review accounts for compliance periodically;\n"
+        "k. Change shared or group account authenticators on removal; and\n"
+        "l. Align account management with termination and transfer processes.\n"
+        "Discussion: Additional explanatory text that must not become requirement m.",
+        page=46,
+        idx=2,
+        score=0.0,
+    )
+    return [c0, c1, c2]
+
+
+def test_extracts_all_lettered_requirements_a_through_l_and_nested_items():
+    chunks = _synthetic_outline_chunks()
+    fields = [
+        ExtractionField(name=f"Requirement {ch}", value_type="text", aliases=[f"{ch}."])
+        for ch in "abcdefghijkl"
+    ] + [
+        ExtractionField(
+            name="Nested Numbered Requirement",
+            value_type="text",
+            aliases=["nested numbered requirement", "numbered sub-requirement"],
+        ),
+        ExtractionField(
+            name="Source Page Number",
+            value_type="number",
+            aliases=["page number"],
+        ),
+        ExtractionField(
+            name="Evidence Text",
+            value_type="text",
+            aliases=["evidence text"],
+        ),
+    ]
+
+    result = extract_structured_fields(fields, chunks)
+
+    assert result["fields_count"] == 15
+    assert result["fields_found"] == 15
+    assert result["conflicting_fields_count"] == 0
+    assert result["missing_fields_count"] == 0
+    assert result["conflicting_fields"] == []
+    assert result["missing_fields"] == []
+    assert (
+        result["fields_found"]
+        + result["conflicting_fields_count"]
+        + result["missing_fields_count"]
+        == result["fields_count"]
+    )
+
+    by_name = {item["field"]: item for item in result["fields"]}
+    for ch in "abcdefghijkl":
+        assert by_name[f"Requirement {ch}"]["status"] == "found"
+        assert by_name[f"Requirement {ch}"]["value"].startswith(f"{ch}.")
+        assert by_name[f"Requirement {ch}"]["evidence"][0]["page_number"] == 46
+
+    # Nested items preserved with parent relationship for d, h, i
+    nested = by_name["Nested Numbered Requirement"]["value"]
+    for parent in ("d", "h", "i"):
+        for num in (1, 2, 3):
+            assert f"{parent}({num})." in nested
+
+    # Requirement d includes its nested 1-3 items
+    req_d = by_name["Requirement d"]["value"]
+    assert "1. Authorized users" in req_d
+    assert "2. Group and role membership" in req_d
+    assert "3. Access authorizations" in req_d
+    # Discussion text must not leak into requirement l
+    assert "Discussion:" not in by_name["Requirement l"]["value"]
+
+    # Source Page Number comes from trusted metadata, never DOI 10.6028
+    assert by_name["Source Page Number"]["value"] == "46"
+    assert by_name["Source Page Number"]["value"] != "10.6028"
+    assert by_name["Evidence Text"]["status"] == "found"
+
+
+def test_numeric_extraction_never_extracts_doi_or_url_fragments():
+    chunk = _make_paged_chunk(
+        "Available free of charge at https://doi.org/10.6028/SAMPLE.DOC.2026 "
+        "and doi:10.1234/example. Standard retention is 7 years."
+    )
+    field = ExtractionField(
+        name="Reference retention",
+        value_type="number",
+        aliases=["retention"],
+    )
+    result = extract_structured_fields([field], [chunk])
+    assert result["fields"][0]["value"] == "7"
+
+    doi_only = _make_paged_chunk(
+        "Source available at https://doi.org/10.6028/SAMPLE.DOC.2026."
+    )
+    page_field = ExtractionField(
+        name="Source Page Number",
+        value_type="number",
+        aliases=["page"],
+    )
+    doi_result = extract_structured_fields([page_field], [doi_only])
+    assert doi_result["fields"][0]["value"] == "46"
+
+
+def test_genuine_cross_document_outline_conflict_is_preserved():
+    doc_a = _make_paged_chunk(
+        "POL-7 ACCESS MANAGEMENT\na. Review accounts every 30 days;\nb. Assign owners.",
+        doc_id="doc-a",
+        source="policy-v1.pdf",
+        page=1,
+    )
+    doc_b = _make_paged_chunk(
+        "POL-7 ACCESS MANAGEMENT\na. Review accounts every 90 days;\nb. Assign owners.",
+        doc_id="doc-b",
+        source="policy-v2.pdf",
+        page=1,
+    )
+    field = ExtractionField(name="Requirement a", value_type="text", aliases=["a."])
+    result = extract_structured_fields([field], [doc_a, doc_b])
+
+    assert result["status"] == "conflict"
+    assert result["conflicting_fields_count"] == 1
+    assert result["fields"][0]["status"] == "conflict"
+    assert len(result["fields"][0]["conflicting_values"]) == 2

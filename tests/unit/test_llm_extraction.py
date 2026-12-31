@@ -1036,3 +1036,84 @@ def test_llm_validation_accepts_scaled_currency_symbol_value():
     candidates = extract_field_with_llm(field, [chunk], model)
     assert len(candidates) == 1
     assert candidates[0]["value"] == "$5 million"
+
+
+def test_build_retrieval_query_preserves_compound_identifier_hyphen():
+    field = ExtractionField(
+        name="POL-7_requirement_a",
+        description="Requirement a of POL-7",
+        value_type="text",
+        aliases=["high-risk account", "POL-7"],
+    )
+    query = build_retrieval_query(field)
+    assert "POL-7" in query
+    assert "high risk account" in query
+    assert "_" not in query
+
+
+def test_section_scoped_extraction_excludes_unrelated_pages_and_keeps_counts_consistent():
+    anchor = SimpleNamespace(
+        content="POL-7 ACCESS POLICY\na. Define accounts;\nb. Assign owners;",
+        metadata={
+            "document_id": "doc-pol",
+            "source": "handbook.pdf",
+            "file_type": "pdf",
+            "chunk_id": "c-0",
+            "page_number": 12,
+            "chunk_index": 0,
+        },
+        relevance_score=-1.2,
+    )
+    continuation = SimpleNamespace(
+        content="c. Monitor usage.",
+        metadata={
+            "document_id": "doc-pol",
+            "source": "handbook.pdf",
+            "file_type": "pdf",
+            "chunk_id": "c-1",
+            "page_number": 12,
+            "chunk_index": 1,
+        },
+        relevance_score=0.0,
+    )
+    unrelated = SimpleNamespace(
+        content="POL-19 OTHER POLICY\na. Something unrelated.",
+        metadata={
+            "document_id": "doc-pol",
+            "source": "handbook.pdf",
+            "file_type": "pdf",
+            "chunk_id": "c-99",
+            "page_number": 99,
+            "chunk_index": 0,
+        },
+        relevance_score=-0.5,
+    )
+
+    class ScopedRetrieval:
+        def search(self, query, _principal, _top_k):
+            assert "POL-7" in query
+            return [anchor, unrelated]
+
+        def expand_authorized_neighbors(self, _query, chunks, _principal):
+            return [*chunks, continuation]
+
+    fields = [
+        ExtractionField(name="Requirement a", value_type="text", aliases=["a."]),
+        ExtractionField(name="Requirement b", value_type="text", aliases=["b."]),
+        ExtractionField(name="Requirement c", value_type="text", aliases=["c."]),
+        ExtractionField(name="Source Page Number", value_type="number", aliases=["page"]),
+    ]
+    result = extract_authorized_document_fields(
+        "Extract all requirements from POL-7 and source page number.",
+        fields,
+        UserPrincipal(user_id="employee-1"),
+        ScopedRetrieval(),
+    )
+
+    assert result["status"] == "complete"
+    assert result["fields_count"] == 4
+    assert result["fields_found"] == 4
+    assert result["conflicting_fields_count"] == 0
+    assert result["missing_fields_count"] == 0
+    assert result["fields"][0]["evidence"][0]["page_number"] == 12
+    assert result["fields"][3]["value"] == "12"

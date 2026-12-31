@@ -94,3 +94,35 @@ def test_schema_generation_fails_if_nvidia_is_not_configured():
         match="Extraction schema generation failed",
     ):
         generate_extraction_fields("Extract the opening time.", settings)
+
+
+def test_schema_generation_deduplicates_and_caps_excess_aliases(monkeypatch):
+    import json
+
+    import app.llm.provider as provider_module
+
+    schema_with_14_aliases = json.dumps(
+        {
+            "fields": [
+                {
+                    "name": "All requirements",
+                    "description": "Every lettered requirement",
+                    "value_type": "text",
+                    "aliases": [f"req {ch}" for ch in "abcdefghijklmn"],
+                }
+            ]
+        }
+    )
+
+    class FakeChatOpenAI:
+        def __init__(self, **kwargs):
+            pass
+
+        def invoke(self, messages, config=None):
+            return SimpleNamespace(content=schema_with_14_aliases)
+
+    monkeypatch.setattr(provider_module, "ChatOpenAI", FakeChatOpenAI)
+    fields = generate_extraction_fields("Extract requirements a through n.", make_settings())
+
+    assert len(fields) == 1
+    assert len(fields[0].aliases) == 10

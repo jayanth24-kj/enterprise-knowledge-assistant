@@ -1063,12 +1063,23 @@ function App() {
 
                   <div className="extraction-summary">
                     <div>
-                      <strong>{extractionResult.fields_found ?? 0}</strong>
+                      <strong>
+                        {Math.min(
+                          extractionResult.fields_found ?? 0,
+                          extractionResult.fields_count ??
+                            extractionResult.fields?.length ??
+                            0
+                        )}
+                      </strong>
                       <span>Fields found</span>
                     </div>
 
                     <div>
-                      <strong>{extractionResult.fields_count ?? 0}</strong>
+                      <strong>
+                        {extractionResult.fields_count ??
+                          extractionResult.fields?.length ??
+                          0}
+                      </strong>
                       <span>Total fields</span>
                     </div>
 
@@ -1078,7 +1089,11 @@ function App() {
                     </div>
 
                     <div>
-                      <strong>{extractionResult.conflicting_fields?.length ?? 0}</strong>
+                      <strong>
+                        {extractionResult.conflicting_fields_count ??
+                          extractionResult.conflicting_fields?.length ??
+                          0}
+                      </strong>
                       <span>Conflicting fields</span>
                     </div>
                   </div>

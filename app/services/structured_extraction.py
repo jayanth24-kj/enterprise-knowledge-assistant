@@ -68,6 +68,21 @@ _EXTRACTION_STOPWORDS = frozenset({
 })
 _BARE_NUMBER = re.compile(r"^\d+(?:,\d{3})*(?:\.\d+)?$")
 _LEADING_NUMBER = re.compile(r"^(\d+(?:,\d{3})*(?:\.\d+)?)\s+\S")
+_URL_OR_DOI = re.compile(
+    r"https?://\S+|\bdoi\s*:\s*\S+|\b10\.\d{4,9}/\S+",
+    re.IGNORECASE,
+)
+_OUTLINE_LETTER = re.compile(r"^\s*([a-z])\.\s+(.+)$")
+_OUTLINE_NUMBER = re.compile(r"^\s*(\d{1,2})\.\s+(.+)$")
+_OUTLINE_END = re.compile(
+    r"^\s*(?:discussion|related\s+controls?|references?|appendix|"
+    r"control\s+enhancements?)\s*:?",
+    re.IGNORECASE,
+)
+_SPECIFIC_LETTER_FIELD = re.compile(
+    r"(?:requirement|item|clause|sub-?control)\s+([a-z])\b|\(([a-z])\)\s*$",
+    re.IGNORECASE,
+)
 
 
 def _stem_word(word: str) -> str:
@@ -174,6 +189,34 @@ def _field_context(field: ExtractionField) -> str:
 def _field_kind(field: ExtractionField) -> str | None:
     context = _field_context(field)
 
+    if re.search(
+        r"\b(source page number|pdf page number|page number|document page)\b",
+        field.name.casefold(),
+    ) or re.search(
+        r"\b(source page number|pdf page number|page number)\b",
+        (field.description or "").casefold(),
+    ):
+        return "page_number"
+    if re.search(
+        r"\b(evidence text|supporting evidence|source excerpt|supporting excerpt)\b",
+        field.name.casefold(),
+    ):
+        return "evidence_text"
+    if re.search(
+        r"\b(nested\s+(?:numbered\s+)?(?:sub-?)?(?:requirements?|items?|clauses?)|"
+        r"numbered\s+sub-?(?:requirements?|items?))\b",
+        context,
+    ):
+        return "nested_requirements"
+    if _SPECIFIC_LETTER_FIELD.search(field.name):
+        return "requirement_item"
+    if re.search(
+        r"\b(all\s+requirements?|lettered\s+requirements?|requirements?\s+list|"
+        r"full\s+requirements?)\b",
+        context,
+    ):
+        return "all_requirements"
+
     # Interpret monetary amount and currency-unit fields independently
     # of the value_type selected by the schema-generation model.
     if re.search(r"\b(currency unit|currency|denomination|denominated in)\b", context):
@@ -257,7 +300,13 @@ def _extract_value(value_type: str, sentence: str, matched_alias: str | None = N
     if pattern is None:
         return None
 
-    matches = list(pattern.finditer(sentence))
+    searchable = sentence
+    if value_type == "number":
+        # Mask URLs and DOI identifiers with equal-length spaces so DOI fragments
+        # like 10.6028 are never extracted as document numeric values.
+        searchable = _URL_OR_DOI.sub(lambda m: " " * len(m.group(0)), sentence)
+
+    matches = list(pattern.finditer(searchable))
     if not matches:
         return None
 
@@ -350,12 +399,328 @@ def _adjacent_value(
     return None
 
 
+def _stitch_chunks_for_outline(chunks: list) -> list[tuple[str, dict, float]]:
+    """Order chunks by (document_id, page_number, chunk_index) and drop overlap dupes."""
+    valid = []
+    for chunk in chunks:
+        content = getattr(chunk, "content", None)
+        metadata = getattr(chunk, "metadata", None)
+        if not isinstance(content, str) or not isinstance(metadata, dict):
+            continue
+        score = float(getattr(chunk, "relevance_score", 0.0))
+        valid.append((content, metadata, score))
+
+    def sort_key(item):
+        meta = item[1]
+        page = meta.get("page_number")
+        idx = meta.get("chunk_index")
+        return (
+            str(meta.get("document_id", "")),
+            page if isinstance(page, int) and not isinstance(page, bool) else 0,
+            idx if isinstance(idx, int) and not isinstance(idx, bool) else 0,
+        )
+
+    valid.sort(key=sort_key)
+
+    # Deduplicate overlapping boundary text between consecutive chunks of the same doc.
+    stitched: list[tuple[str, dict, float]] = []
+    for content, meta, score in valid:
+        if stitched and stitched[-1][1].get("document_id") == meta.get("document_id"):
+            prev_text = stitched[-1][0]
+            max_ov = min(len(prev_text), len(content), 300)
+            overlap_len = 0
+            for k in range(max_ov, 15, -1):
+                if prev_text.endswith(content[:k]):
+                    overlap_len = k
+                    break
+            if overlap_len:
+                content = content[overlap_len:]
+        if content.strip():
+            stitched.append((content, meta, score))
+    return stitched
+
+
+def parse_structured_outline(chunks: list) -> list[dict]:
+    """Parse lettered items and nested numbered sub-items across contiguous chunks."""
+    stitched = _stitch_chunks_for_outline(chunks)
+    if not stitched:
+        return []
+
+    items: list[dict] = []
+    current_letter: dict | None = None
+    current_sub: dict | None = None
+    seen_list = False
+    stopped = False
+
+    def flush_sub() -> None:
+        nonlocal current_sub
+        if current_letter is not None and current_sub is not None:
+            current_sub["text"] = " ".join(current_sub["text"].split()).strip()
+            current_letter["sub_items"].append(current_sub)
+            current_sub = None
+
+    def flush_letter() -> None:
+        nonlocal current_letter
+        flush_sub()
+        if current_letter is not None:
+            current_letter["text"] = " ".join(current_letter["text"].split()).strip()
+            items.append(current_letter)
+            current_letter = None
+
+    for content, meta, score in stitched:
+        if stopped:
+            break
+        ev_base = {
+            "document_id": str(meta.get("document_id", "")),
+            "source": meta.get("source"),
+            "file_type": meta.get("file_type"),
+            "chunk_id": meta.get("chunk_id"),
+            "page_number": (
+                meta.get("page_number")
+                if isinstance(meta.get("page_number"), int)
+                and not isinstance(meta.get("page_number"), bool)
+                else None
+            ),
+            "relevance_score": score,
+        }
+        for raw_line in content.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if seen_list and _OUTLINE_END.match(line):
+                flush_letter()
+                stopped = True
+                break
+
+            letter_match = _OUTLINE_LETTER.match(line)
+            if letter_match:
+                letter = letter_match.group(1).lower()
+                # Accept 'a.' to start, or strictly sequential/forward letters inside a list.
+                expected_ord = (
+                    ord(items[-1]["letter"]) + 1
+                    if (current_letter is None and items)
+                    else (ord(current_letter["letter"]) + 1 if current_letter else ord("a"))
+                )
+                if (not seen_list and letter == "a") or (
+                    seen_list and ord(letter) == expected_ord
+                ):
+                    flush_letter()
+                    seen_list = True
+                    current_letter = {
+                        "letter": letter,
+                        "text": letter_match.group(2).strip(),
+                        "sub_items": [],
+                        "evidence_meta": [ev_base],
+                    }
+                    continue
+
+            if current_letter is not None:
+                num_match = _OUTLINE_NUMBER.match(line)
+                if num_match:
+                    num = int(num_match.group(1))
+                    expected_num = len(current_letter["sub_items"]) + (
+                        2 if current_sub is not None else 1
+                    )
+                    if num == expected_num:
+                        flush_sub()
+                        current_sub = {
+                            "number": num,
+                            "parent": current_letter["letter"],
+                            "text": num_match.group(2).strip(),
+                            "evidence_meta": ev_base,
+                        }
+                        if ev_base["chunk_id"] not in {
+                            m["chunk_id"] for m in current_letter["evidence_meta"]
+                        }:
+                            current_letter["evidence_meta"].append(ev_base)
+                        continue
+
+                if current_sub is not None:
+                    current_sub["text"] += " " + line
+                else:
+                    current_letter["text"] += " " + line
+                if ev_base["chunk_id"] not in {
+                    m["chunk_id"] for m in current_letter["evidence_meta"]
+                }:
+                    current_letter["evidence_meta"].append(ev_base)
+
+    flush_letter()
+    return items
+
+
+def _format_outline_item(item: dict) -> str:
+    """Format a lettered requirement item including its nested numbered sub-items."""
+    lines = [f"{item['letter']}. {item['text']}"]
+    for sub in item["sub_items"]:
+        lines.append(f"  {sub['number']}. {sub['text']}")
+    return "\n".join(lines)
+
+
+def _extract_outline_or_metadata_candidates(
+    field: ExtractionField,
+    kind: str,
+    chunks: list,
+) -> tuple[list[dict], int] | None:
+    """Handle metadata (page_number, evidence_text) and structured outline fields."""
+    if kind == "page_number":
+        candidates: dict[str, dict] = {}
+        seen: set[tuple] = set()
+        dups = 0
+        for chunk in chunks:
+            meta = getattr(chunk, "metadata", None)
+            if not isinstance(meta, dict):
+                continue
+            page = meta.get("page_number")
+            if isinstance(page, bool) or not isinstance(page, int) or page < 1:
+                continue
+            val = str(page)
+            ev = {
+                "text": f"Trusted document metadata: page_number={page}",
+                "document_id": str(meta.get("document_id", "")),
+                "source": meta.get("source"),
+                "file_type": meta.get("file_type"),
+                "chunk_id": meta.get("chunk_id"),
+                "page_number": page,
+                "relevance_score": float(getattr(chunk, "relevance_score", 0.0)),
+                "matched_alias": "metadata.page_number",
+            }
+            ev_key = (ev["document_id"], page, ev["text"])
+            if ev_key in seen:
+                dups += 1
+                continue
+            seen.add(ev_key)
+            candidates.setdefault(val, {"value": val, "evidence": []})
+            candidates[val]["evidence"].append(ev)
+        # Do not return body-regex numbers for page_number even when absent.
+        return list(candidates.values()), dups
+
+    if kind == "evidence_text":
+        stitched = _stitch_chunks_for_outline(chunks)
+        if not stitched:
+            return [], 0
+        first_meta = stitched[0][1]
+        combined_text = "\n\n".join(part[0].strip() for part in stitched if part[0].strip())
+        if not combined_text:
+            return [], 0
+        page = first_meta.get("page_number")
+        ev = {
+            "text": combined_text[:2000],
+            "document_id": str(first_meta.get("document_id", "")),
+            "source": first_meta.get("source"),
+            "file_type": first_meta.get("file_type"),
+            "chunk_id": first_meta.get("chunk_id"),
+            "page_number": (
+                page if isinstance(page, int) and not isinstance(page, bool) else None
+            ),
+            "relevance_score": stitched[0][2],
+            "matched_alias": "section_evidence",
+        }
+        return [{"value": combined_text[:2000], "evidence": [ev]}], 0
+
+    if kind in {"requirement_item", "nested_requirements", "all_requirements"}:
+        # Group by document_id so two documents defining the same section ID
+        # stay separate and genuine cross-document conflicts remain detectable.
+        by_doc: dict[str, list] = {}
+        for chunk in chunks:
+            meta = getattr(chunk, "metadata", None)
+            if isinstance(meta, dict):
+                by_doc.setdefault(str(meta.get("document_id", "")), []).append(chunk)
+
+        candidates = {}
+        for doc_chunks in by_doc.values():
+            outline = parse_structured_outline(doc_chunks)
+            if not outline:
+                continue
+
+            if kind == "requirement_item":
+                m = _SPECIFIC_LETTER_FIELD.search(field.name)
+                target_letter = (m.group(1) or m.group(2)).lower() if m else None
+                matched_items = [it for it in outline if it["letter"] == target_letter]
+                if not matched_items:
+                    continue
+                item = matched_items[0]
+                value = _format_outline_item(item)
+                ev_list = [
+                    {
+                        "text": value,
+                        "document_id": meta["document_id"],
+                        "source": meta["source"],
+                        "file_type": meta["file_type"],
+                        "chunk_id": meta["chunk_id"],
+                        "page_number": meta["page_number"],
+                        "relevance_score": meta["relevance_score"],
+                        "matched_alias": f"outline:{item['letter']}.",
+                    }
+                    for meta in item["evidence_meta"]
+                ]
+                candidates.setdefault(_value_key(value), {"value": value, "evidence": []})
+                candidates[_value_key(value)]["evidence"].extend(ev_list[:1])
+
+            elif kind == "nested_requirements":
+                nested_lines = []
+                ev_meta = None
+                for item in outline:
+                    for sub in item["sub_items"]:
+                        nested_lines.append(
+                            f"{item['letter']}({sub['number']}). {sub['text']}"
+                        )
+                        if ev_meta is None:
+                            ev_meta = sub["evidence_meta"]
+                if not nested_lines or ev_meta is None:
+                    continue
+                value = "\n".join(nested_lines)
+                ev = {
+                    "text": value,
+                    "document_id": ev_meta["document_id"],
+                    "source": ev_meta["source"],
+                    "file_type": ev_meta["file_type"],
+                    "chunk_id": ev_meta["chunk_id"],
+                    "page_number": ev_meta["page_number"],
+                    "relevance_score": ev_meta["relevance_score"],
+                    "matched_alias": "outline:nested",
+                }
+                candidates.setdefault(_value_key(value), {"value": value, "evidence": []})
+                candidates[_value_key(value)]["evidence"].append(ev)
+
+            elif kind == "all_requirements":
+                value = "\n".join(_format_outline_item(item) for item in outline)
+                ev_meta = outline[0]["evidence_meta"][0]
+                ev = {
+                    "text": value,
+                    "document_id": ev_meta["document_id"],
+                    "source": ev_meta["source"],
+                    "file_type": ev_meta["file_type"],
+                    "chunk_id": ev_meta["chunk_id"],
+                    "page_number": ev_meta["page_number"],
+                    "relevance_score": ev_meta["relevance_score"],
+                    "matched_alias": "outline:all",
+                }
+                candidates.setdefault(_value_key(value), {"value": value, "evidence": []})
+                candidates[_value_key(value)]["evidence"].append(ev)
+
+        ordered = list(candidates.values())
+        if ordered:
+            ordered.sort(
+                key=lambda item: item["evidence"][0]["relevance_score"],
+                reverse=True,
+            )
+            return ordered, 0
+        if kind in {"nested_requirements", "all_requirements"}:
+            return [], 0
+
+    return None
+
+
 def _extract_field_candidates(field: ExtractionField, chunks: list) -> tuple[list[dict], int]:
     aliases = field.aliases or [field.name]
     candidates: dict[str, dict] = {}
     seen_evidence: set[tuple] = set()
     duplicate_count = 0
     kind = _field_kind(field)
+
+    specialized = _extract_outline_or_metadata_candidates(field, kind or "", chunks)
+    if specialized is not None:
+        return specialized
 
     for chunk in chunks:
         content = getattr(chunk, "content", "")
@@ -696,6 +1061,11 @@ def extract_structured_fields(
     found_count = sum(item["status"] == "found" for item in extracted)
     conflict_fields = [item["field"] for item in extracted if item["status"] == "conflict"]
     missing_fields = [item["field"] for item in extracted if item["status"] == "not_found"]
+    conflicting_count = len(conflict_fields)
+    missing_count = len(missing_fields)
+
+    if found_count + conflicting_count + missing_count != len(extracted):
+        raise AssertionError("Extraction field counts are internally inconsistent.")
 
     if conflict_fields:
         overall_status = "conflict"
@@ -710,6 +1080,8 @@ def extract_structured_fields(
         "status": overall_status,
         "fields_count": len(extracted),
         "fields_found": found_count,
+        "conflicting_fields_count": conflicting_count,
+        "missing_fields_count": missing_count,
         "missing_fields": missing_fields,
         "conflicting_fields": conflict_fields,
         "fields": extracted,
