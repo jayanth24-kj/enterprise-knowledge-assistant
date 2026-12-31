@@ -110,6 +110,8 @@ def _retrieve_section_scoped_chunks(
     principal,
     retrieval_service,
     top_k: int,
+    *,
+    document_id: str | None = None,
 ) -> list:
     """Retrieve and expand authorized chunks scoped to requested compound identifier(s)."""
     identifiers = extract_identifiers(query)
@@ -121,6 +123,7 @@ def _retrieve_section_scoped_chunks(
         principal,
         retrieval_service,
         max(top_k, 5),
+        document_id=document_id,
     )
     if not anchor_candidates:
         return []
@@ -128,7 +131,11 @@ def _retrieve_section_scoped_chunks(
     heading_anchors = [
         ch
         for ch in anchor_candidates
-        if _has_matching_id_heading(getattr(ch, "content", ""), identifiers)
+        if (
+            document_id is None
+            or str(getattr(ch, "metadata", {}).get("document_id", "")) == document_id
+        )
+        and _has_matching_id_heading(getattr(ch, "content", ""), identifiers)
     ]
     if not heading_anchors:
         return []
@@ -150,6 +157,8 @@ def _retrieve_section_scoped_chunks(
             doc_id = str(meta.get("document_id", ""))
             chunk_id = str(meta.get("chunk_id", ""))
             if doc_id != anchor_doc_id:
+                continue
+            if document_id is not None and doc_id != document_id:
                 continue
             key = (doc_id, chunk_id)
             if key not in seen_ids:
@@ -195,29 +204,14 @@ def extract_authorized_document_fields(
         and settings.llm_external_data_enabled
     )
 
-    scoped_chunks = []
-    if scoped_doc_id is None:
-        scoped_chunks = _retrieve_section_scoped_chunks(
-            query,
-            principal,
-            retrieval_service,
-            top_k,
-        )
-    else:
-        anchor_hits = search_authorized_documents(
-            query,
-            principal,
-            retrieval_service,
-            max(top_k, 5),
-            document_id=scoped_doc_id,
-        )
-        if anchor_hits:
-            scoped_chunks = anchor_hits
-        elif callable(getattr(retrieval_service, "get_authorized_document_chunks", None)):
-            scoped_chunks = retrieval_service.get_authorized_document_chunks(
-                scoped_doc_id,
-                principal,
-            )
+    scoped_chunks = _retrieve_section_scoped_chunks(
+        query,
+        principal,
+        retrieval_service,
+        top_k,
+        document_id=scoped_doc_id,
+    )
+    compact_chunks: list | None = None
 
     field_chunks = {}
     model_candidates = {}
@@ -241,6 +235,29 @@ def extract_authorized_document_fields(
                 top_k,
                 document_id=scoped_doc_id,
             )
+            if scoped_doc_id is not None:
+                chunks = [
+                    ch
+                    for ch in chunks
+                    if str(getattr(ch, "metadata", {}).get("document_id", ""))
+                    == scoped_doc_id
+                ]
+                if not chunks and callable(
+                    getattr(retrieval_service, "get_authorized_document_chunks", None)
+                ):
+                    if compact_chunks is None:
+                        loaded_compact = retrieval_service.get_authorized_document_chunks(
+                            scoped_doc_id,
+                            principal,
+                        )
+                        compact_chunks = [
+                            ch
+                            for ch in loaded_compact
+                            if str(getattr(ch, "metadata", {}).get("document_id", ""))
+                            == scoped_doc_id
+                        ]
+                    if compact_chunks:
+                        chunks = list(compact_chunks)
         field_chunks[field.name] = chunks
 
         for chunk in chunks:

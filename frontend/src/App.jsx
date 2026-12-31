@@ -764,7 +764,10 @@ function App() {
                           <ChevronDown size={12} />
                           <select
                             value={selectedDocumentId}
-                            onChange={(event) => setSelectedDocumentId(event.target.value)}
+                            onChange={(event) => {
+                              setSelectedDocumentId(event.target.value);
+                              setAllowExternalExtraction(false);
+                            }}
                             aria-label="Scope search to a document"
                           >
                             <option value="">All authorized documents</option>
@@ -1031,6 +1034,7 @@ function App() {
                   value={selectedDocumentId}
                   onChange={(event) => {
                     setSelectedDocumentId(event.target.value);
+                    setAllowExternalExtraction(false);
                     setExtractionError("");
                     setExtractionResult(null);
                   }}
@@ -1347,7 +1351,7 @@ function App() {
                       {file ? (
                         <>
                           <strong>{file.name}</strong>
-                          <span>{(file.size / 1024 / 1024).toFixed(2)} MB Â· Ready to upload</span>
+                          <span>{(file.size / 1024 / 1024).toFixed(2)} MB · Ready to upload</span>
                           <button
                             type="button"
                             className="remove-file"
@@ -1360,7 +1364,7 @@ function App() {
                         <>
                           <strong>Drop your document here</strong>
                           <span>or <label htmlFor="document-file">browse your computer</label></span>
-                          <small>PDF, TXT or Markdown Â· Maximum 25 MB</small>
+                          <small>PDF, TXT or Markdown · Maximum 25 MB</small>
                         </>
                       )}
                     </div>
@@ -1406,8 +1410,8 @@ function App() {
                         <div className="upload-progress-heading">
                           <strong>
                             {uploadProgress.transferPercent < 100
-                              ? `Uploading file ? ${uploadProgress.transferPercent}%`
-                              : uploadProgress.server?.message || "Processing document?"}
+                              ? `Uploading file — ${uploadProgress.transferPercent}%`
+                              : uploadProgress.server?.message || "Processing document…"}
                           </strong>
                           <span>
                             {uploadProgress.transferPercent < 100
@@ -1442,7 +1446,7 @@ function App() {
                         <div>
                           <strong>Document successfully ingested.</strong>
                           <span>
-                            {uploadResult.source} Â· {uploadResult.chunks_created} chunks created Â·
+                            {uploadResult.source} · {uploadResult.chunks_created} chunks created ·
                             {" "}{uploadResult.pages_processed} pages processed.
                           </span>
                         </div>
@@ -1459,7 +1463,7 @@ function App() {
                         {uploading
                           ? <LoaderCircle size={16} className="spin" />
                           : <UploadCloud size={16} />}
-                        {uploading ? "Processingâ€¦" : "Upload document"}
+                        {uploading ? "Processing…" : "Upload document"}
                       </button>
                     </div>
                   </form>
@@ -1549,9 +1553,9 @@ function App() {
                           <strong title={document.source}>{document.source}</strong>
                           <span>
                             {(document.file_type || "Document").toUpperCase()}
-                            {" ? "}{document.chunks_count} chunks
+                            {" · "}{document.chunks_count} chunks
                             {document.pages_processed > 0
-                              ? ` ? ${document.pages_processed} pages`
+                              ? ` · ${document.pages_processed} pages`
                               : ""}
                           </span>
                           {document.department && (

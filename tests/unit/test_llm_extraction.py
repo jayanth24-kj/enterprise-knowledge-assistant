@@ -1117,3 +1117,397 @@ def test_section_scoped_extraction_excludes_unrelated_pages_and_keeps_counts_con
     assert result["missing_fields_count"] == 0
     assert result["fields"][0]["evidence"][0]["page_number"] == 12
     assert result["fields"][3]["value"] == "12"
+
+
+def test_document_scoped_extraction_runs_per_field_retrieval_across_pages():
+    doc_chunks = {
+        "archive": SimpleNamespace(
+            content="Atlas archive retains completed supplier assessments exactly 7 years.",
+            metadata={
+                "document_id": "doc-handbook",
+                "source": "handbook.pdf",
+                "file_type": "pdf",
+                "chunk_id": "c-7",
+                "page_number": 7,
+            },
+            relevance_score=1.2,
+        ),
+        "retry": SimpleNamespace(
+            content="Atlas nightly export maximum retries: 4.",
+            metadata={
+                "document_id": "doc-handbook",
+                "source": "handbook.pdf",
+                "file_type": "pdf",
+                "chunk_id": "c-24",
+                "page_number": 24,
+            },
+            relevance_score=1.5,
+        ),
+        "region": SimpleNamespace(
+            content="Meridian records recovery region is Hyderabad.",
+            metadata={
+                "document_id": "doc-handbook",
+                "source": "handbook.pdf",
+                "file_type": "pdf",
+                "chunk_id": "c-51",
+                "page_number": 51,
+            },
+            relevance_score=1.8,
+        ),
+        "risk": SimpleNamespace(
+            content="High-risk supplier review frequency is every 45 calendar days.",
+            metadata={
+                "document_id": "doc-handbook",
+                "source": "handbook.pdf",
+                "file_type": "pdf",
+                "chunk_id": "c-78",
+                "page_number": 78,
+            },
+            relevance_score=1.1,
+        ),
+    }
+
+    class MultiPageScopedService:
+        def __init__(self):
+            self.validated = []
+            self.queries = []
+            self.compact_calls = 0
+
+        def validate_document_access(self, document_id, principal):
+            self.validated.append((document_id, principal.user_id))
+
+        def search(self, query, _principal, _top_k, *, document_id=None):
+            assert document_id == "doc-handbook"
+            self.queries.append(query)
+            lowered = query.casefold()
+            if "archive" in lowered:
+                return [doc_chunks["archive"]]
+            if "retries" in lowered:
+                return [doc_chunks["retry"]]
+            if "recovery region" in lowered:
+                return [doc_chunks["region"]]
+            if "review frequency" in lowered:
+                return [doc_chunks["risk"]]
+            return []
+
+        def get_authorized_document_chunks(self, _document_id, _principal):
+            self.compact_calls += 1
+            return []  # Long document (> 10 chunks)
+
+    service = MultiPageScopedService()
+    fields = [
+        ExtractionField(name="Archive retention", value_type="text", aliases=["archive retains"]),
+        ExtractionField(name="Maximum retries", value_type="number", aliases=["maximum retries"]),
+        ExtractionField(name="Recovery region", value_type="text", aliases=["recovery region"]),
+        ExtractionField(
+            name="High-risk review frequency",
+            value_type="text",
+            aliases=["review frequency"],
+        ),
+        ExtractionField(name="Wi-Fi password", value_type="text", aliases=["wifi password"]),
+    ]
+
+    result = extract_authorized_document_fields(
+        "Extract operational handbook facts",
+        fields,
+        UserPrincipal(user_id="employee-1"),
+        service,
+        document_id="doc-handbook",
+    )
+
+    assert service.validated == [("doc-handbook", "employee-1")]
+    assert len(service.queries) == 5
+    assert service.compact_calls == 1
+    assert result["fields_found"] == 4
+    assert result["missing_fields_count"] == 1
+    assert result["conflicting_fields_count"] == 0
+    by_field = {item["field"]: item for item in result["fields"]}
+    assert by_field["Archive retention"]["evidence"][0]["page_number"] == 7
+    assert by_field["Maximum retries"]["value"] == "4"
+    assert by_field["Maximum retries"]["evidence"][0]["page_number"] == 24
+    assert by_field["Recovery region"]["evidence"][0]["page_number"] == 51
+    assert by_field["High-risk review frequency"]["evidence"][0]["page_number"] == 78
+    assert by_field["Wi-Fi password"]["status"] == "not_found"
+
+
+def test_document_scoped_extraction_expands_nested_control_neighbors():
+    anchor = SimpleNamespace(
+        content=(
+            "AC-2 ACCOUNT MANAGEMENT\n"
+            "a. Define and document types of accounts;\n"
+            "b. Assign account managers;\n"
+            "c. Establish conditions for membership;\n"
+            "d. Specify:\n"
+            "1. Authorized users;\n"
+            "2. Group memberships;\n"
+            "3. Access authorizations;"
+        ),
+        metadata={
+            "document_id": "doc-controls",
+            "source": "controls.pdf",
+            "file_type": "pdf",
+            "chunk_id": "ac2-0",
+            "page_number": 46,
+            "chunk_index": 0,
+        },
+        relevance_score=2.1,
+    )
+    continuation = SimpleNamespace(
+        content=(
+            "e. Require approvals;\n"
+            "f. Create, enable, modify, disable, and remove accounts;\n"
+            "g. Monitor use of accounts;\n"
+            "h. Notify account managers:\n"
+            "1. When accounts are no longer required;\n"
+            "2. When users are terminated;\n"
+            "3. When assignments change;\n"
+            "i. Authorize access based on:\n"
+            "1. Valid access authorization;\n"
+            "2. Intended system usage;\n"
+            "3. Other attributes;\n"
+            "j. Review accounts;\n"
+            "k. Establish a process for reissuing credentials;\n"
+            "l. Align account management with personnel actions."
+        ),
+        metadata={
+            "document_id": "doc-controls",
+            "source": "controls.pdf",
+            "file_type": "pdf",
+            "chunk_id": "ac2-1",
+            "page_number": 46,
+            "chunk_index": 1,
+        },
+        relevance_score=0.0,
+    )
+    unrelated_other_page = SimpleNamespace(
+        content="AC-99 OTHER CONTROL\na. Unrelated passage on another page.",
+        metadata={
+            "document_id": "doc-controls",
+            "source": "controls.pdf",
+            "file_type": "pdf",
+            "chunk_id": "other-99",
+            "page_number": 163,
+            "chunk_index": 0,
+        },
+        relevance_score=-0.2,
+    )
+    foreign_doc_chunk = SimpleNamespace(
+        content="AC-2 ACCOUNT MANAGEMENT\na. Foreign doc must never leak.",
+        metadata={
+            "document_id": "doc-other",
+            "source": "other.pdf",
+            "file_type": "pdf",
+            "chunk_id": "foreign-0",
+            "page_number": 9,
+            "chunk_index": 0,
+        },
+        relevance_score=0.5,
+    )
+
+    class ControlScopedService:
+        def __init__(self):
+            self.search_doc_ids = []
+            self.expand_called = False
+
+        def validate_document_access(self, _document_id, _principal):
+            return None
+
+        def search(self, _query, _principal, _top_k, *, document_id=None):
+            self.search_doc_ids.append(document_id)
+            return [anchor, unrelated_other_page, foreign_doc_chunk]
+
+        def expand_authorized_neighbors(self, _query, chunks, _principal):
+            self.expand_called = True
+            return [*chunks, continuation, foreign_doc_chunk]
+
+    service = ControlScopedService()
+    fields = [
+        *[
+            ExtractionField(name=f"AC-2({letter})", value_type="text", aliases=[f"{letter}."])
+            for letter in "abcdefghijkl"
+        ],
+        ExtractionField(
+            name="Nested Numbered Requirement",
+            value_type="text",
+            aliases=["nested numbered requirement"],
+        ),
+        ExtractionField(name="Source Page Number", value_type="number", aliases=["page"]),
+    ]
+
+    result = extract_authorized_document_fields(
+        "Extract every requirement from AC-2 including nested numbered sub-requirements.",
+        fields,
+        UserPrincipal(user_id="employee-1"),
+        service,
+        document_id="doc-controls",
+    )
+
+    assert service.search_doc_ids == ["doc-controls"]
+    assert service.expand_called is True
+    assert result["status"] == "complete"
+    assert result["fields_found"] == 14
+    assert result["conflicting_fields_count"] == 0
+    assert result["missing_fields_count"] == 0
+    by_field = {item["field"]: item for item in result["fields"]}
+    assert by_field["Source Page Number"]["value"] == "46"
+    assert "d(1)" in by_field["Nested Numbered Requirement"]["value"]
+    assert "h(3)" in by_field["Nested Numbered Requirement"]["value"]
+    assert "i(3)" in by_field["Nested Numbered Requirement"]["value"]
+    for item in result["fields"]:
+        for ev in item["evidence"]:
+            assert ev["document_id"] == "doc-controls"
+            assert ev["page_number"] == 46
+
+
+def test_document_scoped_extraction_enforces_cross_document_isolation_and_auth():
+    from app.retrieval.chroma_store import DocumentAccessDeniedError
+
+    class IsolatedService:
+        def validate_document_access(self, document_id, principal):
+            if document_id == "doc-secret" and principal.user_id != "owner":
+                raise DocumentAccessDeniedError("Forbidden")
+
+        def search(self, _query, _principal, _top_k, *, document_id=None):
+            assert document_id == "doc-allowed"
+            return [
+                SimpleNamespace(
+                    content="Primary region is APAC.",
+                    metadata={
+                        "document_id": "doc-allowed",
+                        "source": "allowed.txt",
+                        "chunk_id": "a-0",
+                    },
+                    relevance_score=1.0,
+                ),
+                SimpleNamespace(
+                    content="Primary region is LEAKED_OTHER_DOC.",
+                    metadata={
+                        "document_id": "doc-other",
+                        "source": "other.txt",
+                        "chunk_id": "o-0",
+                    },
+                    relevance_score=2.0,
+                ),
+            ]
+
+    service = IsolatedService()
+    fields = [ExtractionField(name="Primary region", value_type="text", aliases=["primary region"])]
+
+    try:
+        extract_authorized_document_fields(
+            "Primary region",
+            fields,
+            UserPrincipal(user_id="intruder"),
+            service,
+            document_id="doc-secret",
+        )
+        raise AssertionError("Expected DocumentAccessDeniedError")
+    except DocumentAccessDeniedError:
+        pass
+
+    result = extract_authorized_document_fields(
+        "Primary region",
+        fields,
+        UserPrincipal(user_id="owner"),
+        service,
+        document_id="doc-allowed",
+    )
+    assert result["fields_found"] == 1
+    assert result["conflicting_fields_count"] == 0
+    assert result["fields"][0]["evidence"][0]["document_id"] == "doc-allowed"
+    assert "LEAKED_OTHER_DOC" not in (result["fields"][0]["value"] or "")
+
+
+def test_document_scoped_extraction_preserves_same_document_conflicts():
+    class ConflictingDocService:
+        def validate_document_access(self, _document_id, _principal):
+            return None
+
+        def search(self, _query, _principal, _top_k, *, document_id=None):
+            assert document_id == "doc-conflict"
+            return [
+                SimpleNamespace(
+                    content="Primary region is APAC.",
+                    metadata={
+                        "document_id": "doc-conflict",
+                        "source": "policy.pdf",
+                        "file_type": "pdf",
+                        "chunk_id": "c-1",
+                        "page_number": 3,
+                    },
+                    relevance_score=1.0,
+                ),
+                SimpleNamespace(
+                    content="Primary region is EMEA.",
+                    metadata={
+                        "document_id": "doc-conflict",
+                        "source": "policy.pdf",
+                        "file_type": "pdf",
+                        "chunk_id": "c-2",
+                        "page_number": 19,
+                    },
+                    relevance_score=0.9,
+                ),
+            ]
+
+    result = extract_authorized_document_fields(
+        "Primary region",
+        [ExtractionField(name="Primary region", value_type="text", aliases=["primary region"])],
+        UserPrincipal(user_id="employee-1"),
+        ConflictingDocService(),
+        document_id="doc-conflict",
+    )
+    assert result["status"] == "conflict"
+    assert result["conflicting_fields_count"] == 1
+    assert result["fields"][0]["status"] == "conflict"
+
+
+def test_document_scoped_extraction_keeps_compact_resume_fallback():
+    resume_chunks = [
+        SimpleNamespace(
+            content="Candidate Name: Jane Doe\nTechnical Skills: Python, FastAPI",
+            metadata={
+                "document_id": "doc-resume",
+                "source": "resume.pdf",
+                "file_type": "pdf",
+                "chunk_id": "r-0",
+                "page_number": 1,
+            },
+            relevance_score=0.0,
+        ),
+    ]
+
+    class CompactResumeService:
+        def __init__(self):
+            self.compact_calls = 0
+
+        def validate_document_access(self, _document_id, _principal):
+            return None
+
+        def search(self, _query, _principal, _top_k, *, document_id=None):
+            assert document_id == "doc-resume"
+            return []  # Simulates cross-encoder scoring < -5.0
+
+        def get_authorized_document_chunks(self, document_id, _principal):
+            assert document_id == "doc-resume"
+            self.compact_calls += 1
+            return list(resume_chunks)
+
+    service = CompactResumeService()
+    fields = [
+        ExtractionField(name="Candidate Name", value_type="text", aliases=["candidate name"]),
+        ExtractionField(name="Wi-Fi Password", value_type="text", aliases=["wi-fi password"]),
+    ]
+    result = extract_authorized_document_fields(
+        "Extract candidate name and wi-fi password from resume",
+        fields,
+        UserPrincipal(user_id="owner"),
+        service,
+        document_id="doc-resume",
+    )
+
+    assert service.compact_calls == 1
+    by_field = {item["field"]: item for item in result["fields"]}
+    assert by_field["Candidate Name"]["status"] == "found"
+    assert "Jane Doe" in by_field["Candidate Name"]["value"]
+    assert by_field["Wi-Fi Password"]["status"] == "not_found"
