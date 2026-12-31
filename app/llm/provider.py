@@ -85,7 +85,7 @@ def _create_provider_runnable(
         base_url=spec.base_url,
         temperature=settings.llm_temperature,
         timeout=settings.llm_timeout_seconds,
-        max_retries=0,
+        max_retries=2,
         **provider_options,
     )
 

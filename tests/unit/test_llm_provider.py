@@ -191,3 +191,29 @@ def test_nvidia_failure_automatically_uses_groq(monkeypatch):
 
     assert result == "groq-fallback-response"
     assert calls == ["nvidia", "groq"]
+
+
+def test_provider_configures_transient_retries(monkeypatch):
+    import app.llm.provider as provider_module
+
+    captured = {}
+
+    class FakeChatModel:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        def invoke(self, input_value, config=None):
+            return "ok"
+
+    monkeypatch.setattr(provider_module, "ChatOpenAI", FakeChatModel)
+
+    settings = Settings(
+        _env_file=None,
+        nvidia_api_key="nvidia-test",
+        nvidia_model="nvidia-test-model",
+    )
+    spec = get_configured_providers(settings)[0]
+    runnable = provider_module._create_provider_runnable(spec, settings)
+
+    assert runnable.invoke("ping") == "ok"
+    assert captured["max_retries"] == 2

@@ -2085,3 +2085,125 @@ def test_summary_table_heuristic_distinguishes_inline_references_from_catalog():
     )
     assert _is_summary_table_chunk(prose_with_refs) is False
     assert _is_summary_table_chunk(catalog_table) is True
+
+
+def test_select_hybrid_indices_preserves_normative_heading_per_identifier():
+    import numpy as np
+
+    from app.retrieval.chroma_store import _select_hybrid_indices
+
+    # Simulate 30 cross-references to SEC-1 and SEC-2 that would crowd out
+    # SEC-3's low-cosine normative heading under a global lexical_limit=5.
+    docs = [f"Related Controls: SEC-1, SEC-2 reference item {i}." for i in range(12)]
+    idx_sec1 = len(docs)
+    docs.append("SEC-1 ACCOUNT GOVERNANCE\na. Define accounts;")
+    idx_sec2 = len(docs)
+    docs.append("SEC-2 AUDIT LOGGING\na. Log security events;")
+    idx_sec3 = len(docs)
+    docs.append("SEC-3 SYSTEM MONITORING\na. Monitor runtime alerts;")
+
+    similarities = np.array([0.80 - 0.01 * i for i in range(12)] + [0.40, 0.35, 0.15])
+    selected = _select_hybrid_indices(
+        "Explain SEC-1 account governance, SEC-2 audit logging, and SEC-3 system monitoring.",
+        docs,
+        similarities,
+        dense_limit=3,
+        lexical_limit=3,
+    )
+
+    assert idx_sec1 in selected
+    assert idx_sec2 in selected
+    assert idx_sec3 in selected
+
+
+def test_expand_authorized_neighbors_multi_identifier_round_robin_and_auth(tmp_path):
+    dim = 4
+
+    class UnitEmbeddings:
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [1.0, 0.0, 0.0, 0.0]
+
+    store = ChromaVectorStore(
+        embedding_provider=UnitEmbeddings(),
+        settings=make_settings(tmp_path, embedding_dimension=dim),
+    )
+    alice = UserPrincipal(user_id="alice")
+    specs = [
+        ("pol1-0", 10, 0, "alice", "POL-1 ACCOUNT GOVERNANCE\na. Assign managers;"),
+        ("pol1-1", 10, 1, "alice", "b. Review accounts quarterly;"),
+        ("pol1-2", 10, 2, "alice", "c. Remove inactive accounts;"),
+        ("pol2-0", 20, 0, "alice", "POL-2 EVENT LOGGING\na. Identify events;"),
+        ("pol2-1", 20, 1, "alice", "b. Coordinate logging function;"),
+        ("pol2-2", 20, 2, "bob", "c. Unauthorized private continuation;"),
+        ("pol3-0", 30, 0, "alice", "POL-3 SYSTEM MONITORING\na. Detect attacks;"),
+        ("pol3-1", 30, 1, "alice", "b. Identify unauthorized use;"),
+    ]
+    chunks = []
+    for cid, page, idx, owner_id, text in specs:
+        ch = make_chunk(
+            chunk_id=cid,
+            document_id="doc-policy",
+            owner_id=owner_id,
+            roles=(),
+            content=text,
+        )
+        ch.metadata["page_number"] = page
+        ch.metadata["chunk_index"] = idx
+        chunks.append(ch)
+    store.add_chunks(chunks)
+
+    from app.retrieval.chroma_store import RetrievedChunk
+
+    by_id = {c.metadata["chunk_id"]: c for c in chunks}
+    initial = [
+        RetrievedChunk(
+            content=specs[0][4],
+            metadata=by_id["pol1-0"].metadata,
+            distance=0.1,
+            relevance_score=1.0,
+            score_type="reranker_logit",
+        ),
+        RetrievedChunk(
+            content=specs[3][4],
+            metadata=by_id["pol2-0"].metadata,
+            distance=0.1,
+            relevance_score=0.9,
+            score_type="reranker_logit",
+        ),
+        RetrievedChunk(
+            content=specs[6][4],
+            metadata=by_id["pol3-0"].metadata,
+            distance=0.1,
+            relevance_score=0.8,
+            score_type="reranker_logit",
+        ),
+    ]
+
+    # Budget allows 3 extra chunks (max_total=6 - 3 initial = 3):
+    # round-robin MUST give 1 continuation to EACH of POL-1, POL-2, and POL-3.
+    expanded = store.expand_authorized_neighbors(
+        "Cover POL-1 account governance, POL-2 event logging, and POL-3 system monitoring.",
+        initial,
+        alice,
+        max_expansion=2,
+        max_total=6,
+    )
+    expanded_ids = [c.metadata["chunk_id"] for c in expanded]
+    assert expanded_ids == ["pol1-0", "pol1-1", "pol2-0", "pol2-1", "pol3-0", "pol3-1"]
+    assert all("Unauthorized" not in c.content for c in expanded)
+
+    # With larger budget, unauthorized pol2-2 is still excluded.
+    expanded_full = store.expand_authorized_neighbors(
+        "Cover POL-1 account governance, POL-2 event logging, and POL-3 system monitoring.",
+        initial,
+        alice,
+        max_expansion=2,
+        max_total=10,
+    )
+    full_ids = [c.metadata["chunk_id"] for c in expanded_full]
+    assert "pol1-2" in full_ids
+    assert "pol2-2" not in full_ids
+    assert all("Unauthorized" not in c.content for c in expanded_full)

@@ -453,7 +453,31 @@ def _select_hybrid_indices(
     lexical_scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
     lexical_top = [item[2] for item in lexical_scored[:lexical_limit]]
 
-    return list(dict.fromkeys([*dense_top, *lexical_top]))
+    guaranteed_per_id: list[int] = []
+    if len(query_identifiers) >= 2:
+        # Ensure popular references for one identifier cannot crowd out the
+        # normative heading of another identifier in multi-identifier queries.
+        for ident in sorted(query_identifiers)[:8]:
+            single_id = {ident}
+            best_heading: tuple[float, int] | None = None
+            best_mention: tuple[float, int] | None = None
+            for index, doc in enumerate(documents):
+                if not _contains_standalone_identifier(doc, ident):
+                    continue
+                sim_val = float(similarities[index])
+                if _has_identifier_heading(doc, single_id, query_stems):
+                    rank_key = (sim_val, -index)
+                    if best_heading is None or rank_key > best_heading:
+                        best_heading = rank_key
+                elif not _is_summary_table_chunk(doc):
+                    rank_key = (sim_val, -index)
+                    if best_mention is None or rank_key > best_mention:
+                        best_mention = rank_key
+            chosen = best_heading if best_heading is not None else best_mention
+            if chosen is not None:
+                guaranteed_per_id.append(-chosen[1] if chosen[1] < 0 else 0)
+
+    return list(dict.fromkeys([*dense_top, *guaranteed_per_id, *lexical_top]))
 
 
 class IngestionCancelledError(VectorStoreError):
@@ -1367,27 +1391,12 @@ class ChromaVectorStore:
         max_expansion: int = 6,
         max_total: int = 10,
     ) -> list[RetrievedChunk]:
-        """Expand top anchor chunk with authorized contiguous continuation chunks."""
+        """Expand matching anchor chunk(s) with authorized contiguous continuation chunks."""
         if (
             not chunks
             or not isinstance(principal, UserPrincipal)
             or not principal.is_authenticated
             or not callable(getattr(self.collection, "get", None))
-        ):
-            return chunks
-
-        anchor = chunks[0]
-        anchor_meta = anchor.metadata
-        doc_id = anchor_meta.get("document_id")
-        anchor_index = anchor_meta.get("chunk_index")
-        anchor_page = anchor_meta.get("page_number")
-
-        if (
-            not isinstance(doc_id, str)
-            or not doc_id.strip()
-            or isinstance(anchor_index, bool)
-            or not isinstance(anchor_index, int)
-            or anchor_index < 0
         ):
             return chunks
 
@@ -1406,59 +1415,199 @@ class ChromaVectorStore:
             if isinstance(role, str) and role.strip()
         )
 
-        conditions: list[dict] = [
-            {"document_id": {"$eq": doc_id}},
-            {"access_policy_configured": {"$eq": True}},
-            {"$or": permitted_conditions},
-        ]
-        has_page = not isinstance(anchor_page, bool) and isinstance(anchor_page, int)
-        if has_page:
-            conditions.append(
-                {"page_number": {"$in": [anchor_page, anchor_page + 1, anchor_page + 2]}}
-            )
-
-        raw = self.collection.get(
-            where={"$and": conditions},
-            include=["documents", "metadatas"],
-        )
-        raw_ids = raw.get("ids") or []
-        raw_docs = raw.get("documents") or []
-        raw_metas = raw.get("metadatas") or []
-
-        neighbors: dict[tuple[int | None, int], tuple[str, dict]] = {}
-        for record_id, content, metadata in zip(raw_ids, raw_docs, raw_metas, strict=True):
-            if (
-                not isinstance(record_id, str)
-                or not isinstance(content, str)
-                or not isinstance(metadata, dict)
-                or metadata.get("document_id") != doc_id
-                or metadata.get("chunk_id") != record_id
-            ):
-                continue
-            if not authorize_document(metadata, principal).allowed:
-                continue
-            c_idx = metadata.get("chunk_index")
-            c_page = metadata.get("page_number")
-            if isinstance(c_idx, bool) or not isinstance(c_idx, int) or c_idx < 0:
-                continue
-            page_key = (
-                c_page
-                if (not isinstance(c_page, bool) and isinstance(c_page, int) and c_page >= 1)
-                else None
-            )
-            neighbors[(page_key, c_idx)] = (content, _sanitize_metadata(metadata))
-
         anchor_identifiers = extract_identifiers(query)
-        repeated_lines = _detect_repeated_edge_lines(
-            [(page_key, content) for (page_key, _idx), (content, _meta) in neighbors.items()]
-        )
+        query_stems = _retrieval_stems(query)
+
+        def _fetch_anchor_neighbors(anchor: RetrievedChunk) -> tuple[
+            str,
+            int | None,
+            int,
+            bool,
+            dict[tuple[int | None, int], tuple[str, dict]],
+            frozenset[str],
+        ] | None:
+            anchor_meta = anchor.metadata
+            doc_id = anchor_meta.get("document_id")
+            anchor_index = anchor_meta.get("chunk_index")
+            anchor_page = anchor_meta.get("page_number")
+
+            if (
+                not isinstance(doc_id, str)
+                or not doc_id.strip()
+                or isinstance(anchor_index, bool)
+                or not isinstance(anchor_index, int)
+                or anchor_index < 0
+            ):
+                return None
+
+            conditions: list[dict] = [
+                {"document_id": {"$eq": doc_id}},
+                {"access_policy_configured": {"$eq": True}},
+                {"$or": permitted_conditions},
+            ]
+            has_page = not isinstance(anchor_page, bool) and isinstance(anchor_page, int)
+            if has_page:
+                conditions.append(
+                    {"page_number": {"$in": [anchor_page, anchor_page + 1, anchor_page + 2]}}
+                )
+
+            raw = self.collection.get(
+                where={"$and": conditions},
+                include=["documents", "metadatas"],
+            )
+            raw_ids = raw.get("ids") or []
+            raw_docs = raw.get("documents") or []
+            raw_metas = raw.get("metadatas") or []
+
+            neighbors: dict[tuple[int | None, int], tuple[str, dict]] = {}
+            for record_id, content, metadata in zip(raw_ids, raw_docs, raw_metas, strict=True):
+                if (
+                    not isinstance(record_id, str)
+                    or not isinstance(content, str)
+                    or not isinstance(metadata, dict)
+                    or metadata.get("document_id") != doc_id
+                    or metadata.get("chunk_id") != record_id
+                ):
+                    continue
+                if not authorize_document(metadata, principal).allowed:
+                    continue
+                c_idx = metadata.get("chunk_index")
+                c_page = metadata.get("page_number")
+                if isinstance(c_idx, bool) or not isinstance(c_idx, int) or c_idx < 0:
+                    continue
+                page_key = (
+                    c_page
+                    if (not isinstance(c_page, bool) and isinstance(c_page, int) and c_page >= 1)
+                    else None
+                )
+                neighbors[(page_key, c_idx)] = (content, _sanitize_metadata(metadata))
+
+            repeated_lines = _detect_repeated_edge_lines(
+                [(page_key, content) for (page_key, _idx), (content, _meta) in neighbors.items()]
+            )
+            return doc_id, anchor_page, anchor_index, has_page, neighbors, repeated_lines
+
+        # Multi-identifier queries: expand one matched heading anchor per distinct
+        # identifier in round-robin order without displacing any original chunk.
+        if len(anchor_identifiers) >= 2 and len(chunks) < max_total and max_expansion > 0:
+            selected_positions: list[int] = []
+            matched_ids: set[str] = set()
+            for pos, ch in enumerate(chunks):
+                for ident in sorted(anchor_identifiers):
+                    if ident in matched_ids:
+                        continue
+                    if _has_identifier_heading(ch.content, {ident}, query_stems):
+                        if pos not in selected_positions:
+                            selected_positions.append(pos)
+                        matched_ids.add(ident)
+                if len(selected_positions) >= 5:
+                    break
+
+            if len(selected_positions) >= 2:
+                expansion_budget = max(0, max_total - len(chunks))
+                seen_ids = {
+                    ch.metadata.get("chunk_id")
+                    for ch in chunks
+                    if isinstance(ch.metadata.get("chunk_id"), str)
+                }
+                states = []
+                for pos in selected_positions:
+                    anchor = chunks[pos]
+                    fetched = _fetch_anchor_neighbors(anchor)
+                    if fetched is None:
+                        continue
+                    _doc_id, anchor_page, anchor_index, has_page, neighbors, repeated = fetched
+                    states.append({
+                        "pos": pos,
+                        "curr_page": anchor_page if has_page else None,
+                        "curr_index": anchor_index,
+                        "curr_text": anchor.content,
+                        "neighbors": neighbors,
+                        "repeated": repeated,
+                        "added": [],
+                        "done": False,
+                    })
+
+                total_added = 0
+                for _round in range(max_expansion):
+                    if total_added >= expansion_budget:
+                        break
+                    progressed = False
+                    for st in states:
+                        if total_added >= expansion_budget:
+                            break
+                        if st["done"]:
+                            continue
+                        curr_page = st["curr_page"]
+                        curr_index = st["curr_index"]
+                        neighbors = st["neighbors"]
+                        next_key = None
+                        if (curr_page, curr_index + 1) in neighbors:
+                            next_key = (curr_page, curr_index + 1)
+                        elif curr_page is not None and (curr_page + 1, 0) in neighbors:
+                            next_key = (curr_page + 1, 0)
+                        if next_key is None:
+                            st["done"] = True
+                            continue
+                        next_text, next_meta = neighbors[next_key]
+                        next_id = next_meta.get("chunk_id")
+                        if not _looks_like_continuation(
+                            st["curr_text"],
+                            next_text,
+                            anchor_identifiers,
+                            repeated_lines=st["repeated"],
+                        ):
+                            st["done"] = True
+                            continue
+                        st["curr_page"], st["curr_index"] = next_key
+                        st["curr_text"] = next_text
+                        if next_id in seen_ids:
+                            progressed = True
+                            continue
+                        st["added"].append(
+                            RetrievedChunk(
+                                content=next_text,
+                                metadata=next_meta,
+                                distance=1.0,
+                                relevance_score=0.0,
+                                cosine_similarity=None,
+                                score_type="context_continuation",
+                            )
+                        )
+                        seen_ids.add(next_id)
+                        total_added += 1
+                        progressed = True
+                    if not progressed:
+                        break
+
+                if total_added:
+                    by_pos = {st["pos"]: st["added"] for st in states if st["added"]}
+                    expanded: list[RetrievedChunk] = []
+                    for pos, ch in enumerate(chunks):
+                        expanded.append(ch)
+                        expanded.extend(by_pos.get(pos, ()))
+                    logging.getLogger(__name__).info(
+                        "RAG multi-anchor continuation expansion: anchors=%d "
+                        "added_neighbors=%d total_chunks=%d",
+                        len(by_pos),
+                        total_added,
+                        len(expanded),
+                    )
+                    return expanded
+                return chunks
+
+        anchor = chunks[0]
+        fetched = _fetch_anchor_neighbors(anchor)
+        if fetched is None:
+            return chunks
+        _doc_id, anchor_page, anchor_index, has_page, neighbors, repeated_lines = fetched
         existing_by_id = {
             ch.metadata.get("chunk_id"): ch
             for ch in chunks
             if isinstance(ch.metadata.get("chunk_id"), str)
         }
         contiguous: list[RetrievedChunk] = [anchor]
-        seen_ids = {anchor_meta.get("chunk_id")}
+        seen_ids = {anchor.metadata.get("chunk_id")}
         curr_page = anchor_page if has_page else None
         curr_index = anchor_index
         curr_text = anchor.content
