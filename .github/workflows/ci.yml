@@ -19,7 +19,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      APP_ENV: testing
       PYTHONUNBUFFERED: "1"
 
     steps:
