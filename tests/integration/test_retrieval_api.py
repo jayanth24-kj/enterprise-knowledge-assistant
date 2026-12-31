@@ -1117,3 +1117,83 @@ def test_extract_sends_only_authorized_evidence_after_both_opt_ins(
     assert data["fields"][0]["evidence"][0]["document_id"] == "document-123"
     assert content in captured["messages"][1].content
     assert private_content not in captured["messages"][1].content
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "payload"),
+    [
+        ("/retrieval/search", {"query": "test", "document_id": "secret-doc"}),
+        ("/retrieval/ask", {"query": "test", "document_id": "secret-doc"}),
+        (
+            "/retrieval/extract",
+            {
+                "query": "Extract title",
+                "fields": [{"name": "Title"}],
+                "document_id": "secret-doc",
+            },
+        ),
+    ],
+)
+def test_unauthorized_document_id_returns_403_across_retrieval_endpoints(
+    client,
+    endpoint,
+    payload,
+):
+    from app.retrieval.chroma_store import DocumentAccessDeniedError
+
+    class DeniedRetrieval:
+        def search(self, *args, **kwargs):
+            raise DocumentAccessDeniedError("denied")
+
+        def validate_document_access(self, *args, **kwargs):
+            raise DocumentAccessDeniedError("denied")
+
+    app.state.settings = app.state.settings.model_copy(
+        update={"llm_external_data_enabled": True}
+    )
+    app.state.retrieval_service = DeniedRetrieval()
+    authenticate(client, UserPrincipal(user_id="employee-1"))
+
+    response = client.post(endpoint, json=payload)
+    assert response.status_code == 403
+    assert "not authorized" in response.json()["message"].casefold()
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "payload"),
+    [
+        ("/retrieval/search", {"query": "test", "document_id": "missing-doc"}),
+        ("/retrieval/ask", {"query": "test", "document_id": "missing-doc"}),
+        (
+            "/retrieval/extract",
+            {
+                "query": "Extract title",
+                "fields": [{"name": "Title"}],
+                "document_id": "missing-doc",
+            },
+        ),
+    ],
+)
+def test_missing_document_id_returns_404_across_retrieval_endpoints(
+    client,
+    endpoint,
+    payload,
+):
+    from app.retrieval.chroma_store import DocumentNotFoundError
+
+    class MissingRetrieval:
+        def search(self, *args, **kwargs):
+            raise DocumentNotFoundError("missing")
+
+        def validate_document_access(self, *args, **kwargs):
+            raise DocumentNotFoundError("missing")
+
+    app.state.settings = app.state.settings.model_copy(
+        update={"llm_external_data_enabled": True}
+    )
+    app.state.retrieval_service = MissingRetrieval()
+    authenticate(client, UserPrincipal(user_id="employee-1"))
+
+    response = client.post(endpoint, json=payload)
+    assert response.status_code == 404
+    assert "not found" in response.json()["message"].casefold()

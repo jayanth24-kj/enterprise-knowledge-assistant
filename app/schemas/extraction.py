@@ -54,6 +54,15 @@ class ExtractionRequest(BaseModel):
     fields: list[ExtractionField] | None = Field(default=None, min_length=1, max_length=20)
     top_k: int = Field(default=5, ge=1, le=20)
     allow_external_processing: StrictBool = False
+    document_id: str | None = Field(default=None, max_length=256)
+
+    @field_validator("document_id")
+    @classmethod
+    def normalize_document_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
     @field_validator("query")
     @classmethod

@@ -9,6 +9,10 @@ from app.api.routes.retrieval import (
     get_authenticated_principal,
     get_retrieval_service,
 )
+from app.retrieval.chroma_store import (
+    DocumentAccessDeniedError,
+    DocumentNotFoundError,
+)
 from app.schemas.extraction import ExtractionRequest
 from app.services.extraction_schema_generator import (
     ExtractionSchemaGenerationError,
@@ -78,6 +82,7 @@ async def extract_document_fields(
             fields=fields,
             settings=settings,
             allow_external_processing=payload.allow_external_processing,
+            document_id=payload.document_id,
         )
 
         return {
@@ -86,6 +91,16 @@ async def extract_document_fields(
             "schema_generation": schema_generation,
         }
 
+    except DocumentAccessDeniedError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail="You are not authorized to access the selected document.",
+        ) from exc
+    except DocumentNotFoundError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail="Selected document was not found.",
+        ) from exc
     except HTTPException:
         raise
     except Exception as exc:

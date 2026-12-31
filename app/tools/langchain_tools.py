@@ -18,18 +18,24 @@ def create_document_tools(
 ) -> dict:
     """Create request-scoped tools bound to the authenticated principal."""
 
-    def search_documents(query: str, top_k: int = 5):
+    def search_documents(
+        query: str,
+        top_k: int = 5,
+        document_id: str | None = None,
+    ):
         return search_authorized_documents(
             query,
             principal,
             retrieval_service,
             top_k,
+            document_id=document_id,
         )
 
     def extract_fields(
         query: str,
         fields: list[ExtractionField],
         top_k: int = 5,
+        document_id: str | None = None,
     ) -> dict:
         return extract_authorized_document_fields(
             query,
@@ -39,6 +45,7 @@ def create_document_tools(
             top_k,
             settings=settings,
             allow_external_processing=allow_external_processing,
+            document_id=document_id,
         )
 
     search_tool = StructuredTool.from_function(

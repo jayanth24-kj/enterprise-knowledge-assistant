@@ -3,7 +3,7 @@
 import logging
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
 from app.embeddings.factory import create_embedding_runtime
@@ -11,6 +11,8 @@ from app.embeddings.nvidia import EmbeddingError
 from app.llm.provider import LLMConfigurationError, build_chat_model
 from app.retrieval.chroma_store import (
     ChromaVectorStore,
+    DocumentAccessDeniedError,
+    DocumentNotFoundError,
     RetrievedChunk,
     VectorStoreError,
 )
@@ -31,6 +33,15 @@ class RetrievalRequest(BaseModel):
 
     query: str = Field(min_length=1, max_length=4000)
     top_k: int | None = Field(default=None, ge=1, le=20)
+    document_id: str | None = Field(default=None, max_length=256)
+
+    @field_validator("document_id")
+    @classmethod
+    def normalize_document_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
 
 class RetrievedResult(BaseModel):
@@ -54,6 +65,15 @@ class AskRequest(BaseModel):
 
     query: str = Field(min_length=1, max_length=4000)
     top_k: int | None = Field(default=None, ge=1, le=20)
+    document_id: str | None = Field(default=None, max_length=256)
+
+    @field_validator("document_id")
+    @classmethod
+    def normalize_document_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
 
 class AnswerSource(BaseModel):
@@ -233,6 +253,7 @@ async def ask_documents(
             settings=settings,
             model_factory=build_chat_model,
             answer_generator=generate_grounded_answer,
+            document_id=payload.document_id,
         )
 
         sources = workflow_result["sources"]
@@ -245,6 +266,18 @@ async def ask_documents(
             sources=[AnswerSource(**source) for source in sources],
             request_id=request_id,
         )
+
+    except DocumentAccessDeniedError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail="You are not authorized to access the selected document.",
+        ) from exc
+
+    except DocumentNotFoundError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail="Selected document was not found.",
+        ) from exc
 
     except (EmbeddingError, VectorStoreError) as exc:
         logger.warning(
@@ -311,12 +344,22 @@ async def search_documents(
         )
 
     try:
-        chunks = await run_in_threadpool(
-            service.search,
-            payload.query.strip(),
-            principal,
-            top_k,
-        )
+        if payload.document_id is not None:
+            chunks = await run_in_threadpool(
+                lambda: service.search(
+                    payload.query.strip(),
+                    principal,
+                    top_k,
+                    document_id=payload.document_id,
+                )
+            )
+        else:
+            chunks = await run_in_threadpool(
+                service.search,
+                payload.query.strip(),
+                principal,
+                top_k,
+            )
 
         results = [serialize_result(chunk) for chunk in chunks]
 
@@ -327,6 +370,18 @@ async def search_documents(
             results=results,
             request_id=request_id,
         )
+
+    except DocumentAccessDeniedError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail="You are not authorized to access the selected document.",
+        ) from exc
+
+    except DocumentNotFoundError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail="Selected document was not found.",
+        ) from exc
 
     except (VectorStoreError, EmbeddingError) as exc:
         logger.warning(

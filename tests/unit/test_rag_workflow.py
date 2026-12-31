@@ -353,3 +353,76 @@ def test_generate_grounded_answer_exposes_score_type_and_cosine_similarity():
     assert sources[0]["relevance_score"] == -1.25
     assert sources[0]["cosine_similarity"] == 0.45
     assert sources[0]["score_type"] == "reranker_logit"
+
+
+def test_scoped_compact_document_answers_meta_query_and_abstains_unsupported(principal):
+    from app.services.rag_service import INSUFFICIENT_EVIDENCE_MARKER
+
+    doc_chunk = RetrievedChunk(
+        content="Candidate Profile: Alex Rivera. B.Tech CS. 3 years AI/ML experience.",
+        metadata={
+            "document_id": "doc-resume",
+            "source": "Alex_Resume.pdf",
+            "file_type": "pdf",
+            "chunk_id": "r-0",
+            "page_number": 1,
+            "chunk_index": 0,
+        },
+        distance=1.0,
+        relevance_score=0.0,
+        cosine_similarity=None,
+        score_type="document_scope",
+    )
+    retrieval = Mock()
+    retrieval.search.return_value = []
+    retrieval.get_authorized_document_chunks.return_value = [doc_chunk]
+
+    # Answerable meta-question succeeds via compact scoped chunks.
+    answered = execute_rag_workflow(
+        "What is the name of the candidate in the uploaded resume?",
+        principal,
+        5,
+        retrieval,
+        object(),
+        Mock(return_value=object()),
+        Mock(return_value=("Alex Rivera [S1]", [{"source_id": "S1", "page_number": 1}])),
+        document_id="doc-resume",
+    )
+    assert answered["status"] == "answered"
+    assert answered["answer"] == "Alex Rivera [S1]"
+    retrieval.search.assert_called_with(
+        "What is the name of the candidate in the uploaded resume?",
+        principal,
+        5,
+        document_id="doc-resume",
+    )
+    retrieval.get_authorized_document_chunks.assert_called_once_with("doc-resume", principal)
+
+    # Unsupported question against the same selected document abstains cleanly.
+    abstained = execute_rag_workflow(
+        "What is the cafeteria menu?",
+        principal,
+        5,
+        retrieval,
+        object(),
+        Mock(return_value=object()),
+        Mock(return_value=(INSUFFICIENT_EVIDENCE_MARKER, [])),
+        document_id="doc-resume",
+    )
+    assert abstained["status"] == "insufficient_evidence"
+    assert abstained["sources"] == []
+
+    # Without document_id, empty search abstains without calling document-scope fallback.
+    global_retrieval = Mock()
+    global_retrieval.search.return_value = []
+    global_abstained = execute_rag_workflow(
+        "What is the name of the candidate?",
+        principal,
+        5,
+        global_retrieval,
+        object(),
+        Mock(),
+        Mock(),
+    )
+    assert global_abstained["status"] == "insufficient_evidence"
+    global_retrieval.get_authorized_document_chunks.assert_not_called()

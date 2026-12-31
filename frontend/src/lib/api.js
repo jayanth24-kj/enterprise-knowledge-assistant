@@ -58,12 +58,16 @@ export async function deleteDocument(instance, account, documentId) {
   return response.data;
 }
 
-export async function searchDocuments(instance, account, query, topK = 5) {
+export async function searchDocuments(instance, account, query, topK = 5, documentId = "") {
   const token = await getAccessToken(instance, account);
+  const payload = { query, top_k: topK };
+  if (documentId) {
+    payload.document_id = documentId;
+  }
 
   const response = await api.post(
     "/retrieval/search",
-    { query, top_k: topK },
+    payload,
     {
       headers: {
         Authorization: `Bearer ${token}`,
@@ -75,12 +79,16 @@ export async function searchDocuments(instance, account, query, topK = 5) {
   return response.data;
 }
 
-export async function askDocuments(instance, account, query, topK = 5) {
+export async function askDocuments(instance, account, query, topK = 5, documentId = "") {
   const token = await getAccessToken(instance, account);
+  const payload = { query, top_k: topK };
+  if (documentId) {
+    payload.document_id = documentId;
+  }
 
   const response = await api.post(
     "/retrieval/ask",
-    { query, top_k: topK },
+    payload,
     {
       headers: {
         Authorization: `Bearer ${token}`,
@@ -115,7 +123,8 @@ export async function extractDocuments(
   query,
   fields,
   topK = 5,
-  allowExternalProcessing = false
+  allowExternalProcessing = false,
+  documentId = ""
 ) {
   const token = await getAccessToken(instance, account);
 
@@ -127,6 +136,9 @@ export async function extractDocuments(
 
   if (Array.isArray(fields)) {
     payload.fields = fields;
+  }
+  if (documentId) {
+    payload.document_id = documentId;
   }
 
   const response = await api.post(

@@ -102,6 +102,7 @@ function App() {
   const [uploadProgress, setUploadProgress] = useState(null);
   const [dragging, setDragging] = useState(false);
   const [extractionQuery, setExtractionQuery] = useState("");
+  const [selectedDocumentId, setSelectedDocumentId] = useState("");
   const [allowExternalExtraction, setAllowExternalExtraction] = useState(false);
   const [extractionResult, setExtractionResult] = useState(null);
   const [extracting, setExtracting] = useState(false);
@@ -318,7 +319,8 @@ function App() {
         instance,
         account,
         cleanQuery,
-        Number(topK)
+        Number(topK),
+        selectedDocumentId
       );
 
       setResults((data.sources || []).map((source) => ({
@@ -371,7 +373,8 @@ function App() {
         cleanQuery,
         undefined,
         5,
-        allowExternalExtraction
+        allowExternalExtraction,
+        selectedDocumentId
       );
 
       setExtractionResult(response);
@@ -435,6 +438,9 @@ function App() {
       setDocuments((current) =>
         current.filter((item) => item.document_id !== document.document_id)
       );
+      if (selectedDocumentId === document.document_id) {
+        setSelectedDocumentId("");
+      }
     } catch (error) {
       setDocumentsError(getApiError(error));
     } finally {
@@ -736,6 +742,27 @@ function App() {
                             <option value="20">20 results</option>
                           </select>
                         </label>
+                        <label className="tool-select">
+                          <FileText size={15} />
+                          <span>
+                            {selectedDocumentId
+                              ? (documents.find((d) => d.document_id === selectedDocumentId)?.source || "Selected doc")
+                              : "All documents"}
+                          </span>
+                          <ChevronDown size={12} />
+                          <select
+                            value={selectedDocumentId}
+                            onChange={(event) => setSelectedDocumentId(event.target.value)}
+                            aria-label="Scope search to a document"
+                          >
+                            <option value="">All authorized documents</option>
+                            {documents.map((doc) => (
+                              <option key={doc.document_id} value={doc.document_id}>
+                                {doc.source}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
                         <span className="composer-divider" />
                         <span className="composer-secure">
                           <ShieldCheck size={14} /> Authorised sources
@@ -912,6 +939,11 @@ function App() {
                                   <span>CONTINUATION</span>
                                   <strong>Adjacent</strong>
                                 </>
+                              ) : result.score_type === "document_scope" ? (
+                                <>
+                                  <span>DOCUMENT SCOPE</span>
+                                  <strong>Selected</strong>
+                                </>
                               ) : (
                                 <>
                                   <span>EMBEDDING SIMILARITY</span>
@@ -977,6 +1009,28 @@ function App() {
               </div>
 
               <form className="extraction-panel" onSubmit={runExtraction}>
+                <label className="extraction-label" htmlFor="extraction-document-scope">
+                  DOCUMENT SCOPE (OPTIONAL)
+                </label>
+                <select
+                  id="extraction-document-scope"
+                  className="extraction-query"
+                  style={{ minHeight: "auto", padding: "10px 12px", marginBottom: "14px" }}
+                  value={selectedDocumentId}
+                  onChange={(event) => {
+                    setSelectedDocumentId(event.target.value);
+                    setExtractionError("");
+                    setExtractionResult(null);
+                  }}
+                >
+                  <option value="">All authorized documents</option>
+                  {documents.map((doc) => (
+                    <option key={doc.document_id} value={doc.document_id}>
+                      {doc.source}
+                    </option>
+                  ))}
+                </select>
+
                 <label className="extraction-label" htmlFor="extraction-query">
                   WHAT INFORMATION DO YOU NEED?
                 </label>

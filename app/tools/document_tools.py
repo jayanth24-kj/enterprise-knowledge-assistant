@@ -65,6 +65,8 @@ def search_authorized_documents(
     principal,
     retrieval_service,
     top_k: int = 5,
+    *,
+    document_id: str | None = None,
 ):
     """Search documents using the caller's authenticated identity."""
 
@@ -76,6 +78,17 @@ def search_authorized_documents(
 
     if principal is None:
         raise ValueError("An authenticated principal is required.")
+
+    if document_id is not None:
+        cleaned_doc_id = document_id.strip() if isinstance(document_id, str) else ""
+        if not cleaned_doc_id or len(cleaned_doc_id) > 256:
+            raise ValueError("document_id must contain 1 to 256 characters.")
+        return retrieval_service.search(
+            query.strip(),
+            principal,
+            top_k,
+            document_id=cleaned_doc_id,
+        )
 
     return retrieval_service.search(query.strip(), principal, top_k)
 
@@ -155,6 +168,7 @@ def extract_authorized_document_fields(
     *,
     settings=None,
     allow_external_processing: bool = False,
+    document_id: str | None = None,
 ) -> dict:
     """Retrieve and extract each field only from the caller's authorized passages."""
 
@@ -165,8 +179,15 @@ def extract_authorized_document_fields(
         query=query,
         fields=fields,
         top_k=top_k,
+        document_id=document_id,
     )
     fields = validated_request.fields or []
+    scoped_doc_id = validated_request.document_id
+
+    if scoped_doc_id is not None and callable(
+        getattr(retrieval_service, "validate_document_access", None)
+    ):
+        retrieval_service.validate_document_access(scoped_doc_id, principal)
 
     use_llm = bool(
         allow_external_processing
@@ -174,12 +195,29 @@ def extract_authorized_document_fields(
         and settings.llm_external_data_enabled
     )
 
-    scoped_chunks = _retrieve_section_scoped_chunks(
-        query,
-        principal,
-        retrieval_service,
-        top_k,
-    )
+    scoped_chunks = []
+    if scoped_doc_id is None:
+        scoped_chunks = _retrieve_section_scoped_chunks(
+            query,
+            principal,
+            retrieval_service,
+            top_k,
+        )
+    else:
+        anchor_hits = search_authorized_documents(
+            query,
+            principal,
+            retrieval_service,
+            max(top_k, 5),
+            document_id=scoped_doc_id,
+        )
+        if anchor_hits:
+            scoped_chunks = anchor_hits
+        elif callable(getattr(retrieval_service, "get_authorized_document_chunks", None)):
+            scoped_chunks = retrieval_service.get_authorized_document_chunks(
+                scoped_doc_id,
+                principal,
+            )
 
     field_chunks = {}
     model_candidates = {}
@@ -201,6 +239,7 @@ def extract_authorized_document_fields(
                 principal,
                 retrieval_service,
                 top_k,
+                document_id=scoped_doc_id,
             )
         field_chunks[field.name] = chunks
 

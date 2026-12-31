@@ -13,6 +13,7 @@ class ExtractionWorkflowState(TypedDict, total=False):
     fields: list[ExtractionField]
     principal: Any
     top_k: int
+    document_id: str | None
     result: dict
 
 
@@ -25,6 +26,7 @@ def execute_extraction_workflow(
     *,
     settings: Any = None,
     allow_external_processing: bool = False,
+    document_id: str | None = None,
 ) -> dict:
     """Execute structured extraction through the shared authorized tool."""
 
@@ -54,13 +56,14 @@ def execute_extraction_workflow(
         return {"query": normalized}
 
     def extract_fields(state: ExtractionWorkflowState) -> dict:
-        result = extraction_tool.invoke(
-            {
-                "query": state["query"],
-                "fields": [field.model_dump() for field in state["fields"]],
-                "top_k": state["top_k"],
-            }
-        )
+        tool_input: dict[str, Any] = {
+            "query": state["query"],
+            "fields": [field.model_dump() for field in state["fields"]],
+            "top_k": state["top_k"],
+        }
+        if state.get("document_id") is not None:
+            tool_input["document_id"] = state["document_id"]
+        result = extraction_tool.invoke(tool_input)
         return {"result": result}
 
     graph = StateGraph(ExtractionWorkflowState)
@@ -76,5 +79,6 @@ def execute_extraction_workflow(
             "fields": fields,
             "principal": principal,
             "top_k": top_k,
+            "document_id": document_id,
         }
     )["result"]

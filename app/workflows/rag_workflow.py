@@ -17,6 +17,7 @@ class RAGWorkflowState(TypedDict, total=False):
     query: str
     principal: Any
     top_k: int
+    document_id: str | None
     chunks: list[RetrievedChunk]
     status: str
     answer: str
@@ -31,6 +32,8 @@ def execute_rag_workflow(
     settings: Any,
     model_factory: Callable,
     answer_generator: Callable,
+    *,
+    document_id: str | None = None,
 ) -> dict:
     """Run an isolated, authorization-aware RAG workflow."""
 
@@ -49,13 +52,29 @@ def execute_rag_workflow(
         return {"query": normalized}
 
     def retrieve_authorized_documents(state: RAGWorkflowState) -> dict:
-        chunks = search_tool.invoke(
-            {
-                "query": state["query"],
-                "top_k": state["top_k"],
-            }
-        )
+        scoped_doc_id = state.get("document_id")
+        tool_input: dict[str, Any] = {
+            "query": state["query"],
+            "top_k": state["top_k"],
+        }
+        if scoped_doc_id is not None:
+            tool_input["document_id"] = scoped_doc_id
+
+        chunks = search_tool.invoke(tool_input)
         if (
+            not chunks
+            and scoped_doc_id is not None
+            and callable(getattr(retrieval_service, "get_authorized_document_chunks", None))
+        ):
+            # For an explicitly selected compact authorized document (e.g., a
+            # 1-3 page resume or memo), pass its authorized chunks directly so
+            # document-level questions can be answered while the LLM still
+            # abstains on unsupported questions.
+            chunks = retrieval_service.get_authorized_document_chunks(
+                scoped_doc_id,
+                state["principal"],
+            )
+        elif (
             chunks
             and is_exhaustive_query(state["query"])
             and callable(getattr(retrieval_service, "expand_authorized_neighbors", None))
@@ -133,5 +152,6 @@ def execute_rag_workflow(
             "query": query,
             "principal": principal,
             "top_k": top_k,
+            "document_id": document_id,
         }
     )

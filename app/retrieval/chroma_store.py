@@ -44,6 +44,14 @@ class VectorStoreError(RuntimeError):
     """Raised when vector storage or retrieval cannot be completed."""
 
 
+class DocumentNotFoundError(VectorStoreError):
+    """Raised when an explicitly requested document does not exist."""
+
+
+class DocumentAccessDeniedError(VectorStoreError):
+    """Raised when the authenticated principal cannot access a requested document."""
+
+
 _LIST_MARKER_LINE = re.compile(
     r"^\s*(?:[a-z]\.|[0-9]{1,2}\.|\([a-z0-9]{1,3}\)|[-*\u2022])\s+\S",
     re.IGNORECASE,
@@ -195,6 +203,42 @@ def _sanitize_metadata(metadata: dict) -> dict:
     return safe_metadata
 
 
+_GENERIC_FILENAME_TERMS = frozenset({
+    "document", "documents", "file", "files", "uploaded", "upload",
+    "pdf", "txt", "md", "markdown", "doc", "docx", "copy", "final",
+    "draft", "version", "new", "latest", "data", "info", "information",
+})
+
+
+def _normalize_source_filename(source: object) -> str:
+    """Return a sanitized, human-readable filename without extension or path."""
+    if not isinstance(source, str):
+        return ""
+    basename = Path(source.replace("\\", "/")).name
+    stem = Path(basename).stem if basename else ""
+    cleaned = re.sub(r"[_.-]+", " ", stem)
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", cleaned)
+    normalized = " ".join(cleaned.split())
+    return normalized[:120].strip()
+
+
+def _format_reranker_passage(content: str, metadata: dict) -> str:
+    """Prepend sanitized source filename for cross-encoder scoring only."""
+    label = _normalize_source_filename(metadata.get("source"))
+    if not label:
+        return content
+    return f"Document: {label}\n{content}"
+
+
+def _filename_stems(source: object) -> set[str]:
+    label = _normalize_source_filename(source)
+    if not label:
+        return set()
+    return set(
+        content_stems(label, extra_stopwords=_GENERIC_FILENAME_TERMS | INSTRUCTION_STOPWORDS)
+    )
+
+
 def _select_hybrid_indices(
     query: str,
     documents: list[str],
@@ -202,8 +246,9 @@ def _select_hybrid_indices(
     *,
     dense_limit: int,
     lexical_limit: int,
+    sources: list[str | None] | None = None,
 ) -> list[int]:
-    """Combine exact dense cosine ranking with IDF-weighted lexical and heading recall."""
+    """Combine dense cosine ranking with IDF-weighted lexical, heading, and filename recall."""
     dense_order = np.argsort(-similarities)
     dense_top = [int(index) for index in dense_order[:dense_limit]]
 
@@ -225,9 +270,32 @@ def _select_hybrid_indices(
                 if _contains_standalone_identifier(doc, ident):
                     id_freq[ident] += 1
 
+    # Compute IDF across distinct authorized source filenames so rare
+    # document-type terms (e.g. "resume", "runbook") boost candidate recall
+    # without letting generic words override content relevance.
+    source_stems_per_chunk: list[set[str]] = (
+        [_filename_stems(src) for src in sources]
+        if sources is not None and len(sources) == len(documents)
+        else [set() for _ in documents]
+    )
+    distinct_sources: dict[str, set[str]] = {}
+    if sources is not None and len(sources) == len(documents):
+        for src, f_stems in zip(sources, source_stems_per_chunk, strict=True):
+            label = _normalize_source_filename(src).casefold()
+            if label and label not in distinct_sources:
+                distinct_sources[label] = f_stems
+
+    source_term_freq: Counter[str] = Counter()
+    for f_stems in distinct_sources.values():
+        for stem in query_stems & f_stems:
+            source_term_freq[stem] += 1
+    total_sources = len(distinct_sources)
+
     total_docs = len(documents)
     lexical_scored: list[tuple[float, float, int]] = []
-    for index, (doc, stems) in enumerate(zip(documents, doc_stems, strict=True)):
+    for index, (doc, stems, f_stems) in enumerate(
+        zip(documents, doc_stems, source_stems_per_chunk, strict=True)
+    ):
         overlap = query_stems & stems
         score = sum(
             math.log((total_docs + 1.0) / (doc_freq[stem] + 1.0)) + 1.0
@@ -239,6 +307,14 @@ def _select_hybrid_indices(
                     score += math.log((total_docs + 1.0) / (id_freq[ident] + 1.0)) + 2.0
             if _has_identifier_heading(doc, query_identifiers, query_stems):
                 score += 6.0
+        filename_overlap = (query_stems & f_stems) - _GENERIC_FILENAME_TERMS
+        if filename_overlap and total_sources > 0:
+            filename_bonus = sum(
+                0.5 * (math.log((total_sources + 1.0) / (source_term_freq[stem] + 1.0)) + 1.0)
+                for stem in filename_overlap
+                if source_term_freq[stem] > 0
+            )
+            score += min(2.0, filename_bonus)
         if score <= 0.0:
             continue
         lexical_scored.append((score, float(similarities[index]), index))
@@ -610,11 +686,118 @@ class ChromaVectorStore:
                     )
             raise VectorStoreError("Unable to persist document chunks.") from exc
 
+    def validate_document_access(
+        self,
+        document_id: str,
+        principal: UserPrincipal,
+    ) -> None:
+        """Fail closed unless the principal is authorized for every chunk of document_id."""
+        if not isinstance(document_id, str) or not document_id.strip():
+            raise DocumentNotFoundError("A valid document identifier is required.")
+
+        if not isinstance(principal, UserPrincipal) or not principal.is_authenticated:
+            raise DocumentAccessDeniedError("An authenticated principal is required.")
+
+        if not callable(getattr(self.collection, "get", None)):
+            raise VectorStoreError("Document scope validation is unavailable.")
+
+        records = self.collection.get(
+            where={"document_id": {"$eq": document_id.strip()}},
+            include=["metadatas"],
+        )
+        ids = records.get("ids") or []
+        metadatas = records.get("metadatas") or []
+
+        if not ids:
+            raise DocumentNotFoundError("Selected document was not found.")
+
+        if len(ids) != len(metadatas):
+            raise DocumentAccessDeniedError("Document authorization metadata is incomplete.")
+
+        for record_id, metadata in zip(ids, metadatas, strict=True):
+            if (
+                not isinstance(record_id, str)
+                or not isinstance(metadata, dict)
+                or metadata.get("document_id") != document_id.strip()
+                or metadata.get("chunk_id") != record_id
+            ):
+                raise DocumentAccessDeniedError("Document authorization metadata is invalid.")
+
+            if not authorize_document(metadata, principal).allowed:
+                raise DocumentAccessDeniedError(
+                    "You are not authorized to access the selected document."
+                )
+
+    def get_authorized_document_chunks(
+        self,
+        document_id: str,
+        principal: UserPrincipal,
+        *,
+        max_chunks: int = 10,
+    ) -> list[RetrievedChunk]:
+        """Return all authorized chunks for a compact, explicitly selected document."""
+        if not isinstance(document_id, str) or not document_id.strip():
+            raise DocumentNotFoundError("A valid document identifier is required.")
+
+        target_id = document_id.strip()
+        self.validate_document_access(target_id, principal)
+
+        records = self.collection.get(
+            where={"document_id": {"$eq": target_id}},
+            include=["documents", "metadatas"],
+        )
+        ids = records.get("ids") or []
+        docs = records.get("documents") or []
+        metas = records.get("metadatas") or []
+
+        if not ids or not (len(ids) == len(docs) == len(metas)):
+            return []
+        if len(ids) > max_chunks:
+            return []
+
+        chunks: list[RetrievedChunk] = []
+        for record_id, content, metadata in zip(ids, docs, metas, strict=True):
+            if (
+                not isinstance(record_id, str)
+                or not isinstance(content, str)
+                or not isinstance(metadata, dict)
+                or metadata.get("document_id") != target_id
+                or metadata.get("chunk_id") != record_id
+            ):
+                raise DocumentAccessDeniedError("Document authorization metadata is invalid.")
+            if not authorize_document(metadata, principal).allowed:
+                raise DocumentAccessDeniedError(
+                    "You are not authorized to access the selected document."
+                )
+            chunks.append(
+                RetrievedChunk(
+                    content=content,
+                    metadata=_sanitize_metadata(metadata),
+                    distance=1.0,
+                    relevance_score=0.0,
+                    cosine_similarity=None,
+                    score_type="document_scope",
+                )
+            )
+
+        def _sort_key(chunk: RetrievedChunk) -> tuple[int, int]:
+            page = chunk.metadata.get("page_number")
+            idx = chunk.metadata.get("chunk_index")
+            return (
+                page if isinstance(page, int) and not isinstance(page, bool) else 0,
+                idx if isinstance(idx, int) and not isinstance(idx, bool) else 0,
+            )
+
+        chunks.sort(key=_sort_key)
+        return chunks
+
     def search(
         self,
         query: str,
         principal: UserPrincipal,
         top_k: int | None = None,
+        *,
+        document_id: str | None = None,
     ) -> list[RetrievedChunk]:
         """Return only authorized, sufficiently relevant chunks."""
 
@@ -631,6 +814,13 @@ class ChromaVectorStore:
 
         if not principal.is_authenticated:
             return []
+
+        scoped_doc_id = None
+        if document_id is not None:
+            if not isinstance(document_id, str) or not document_id.strip():
+                raise DocumentNotFoundError("A valid document identifier is required.")
+            scoped_doc_id = document_id.strip()
+            self.validate_document_access(scoped_doc_id, principal)
 
         try:
             total = self.collection.count()
@@ -661,12 +851,14 @@ class ChromaVectorStore:
                 if isinstance(role, str) and role.strip()
             )
 
-            where_filter = {
-                "$and": [
-                    {"access_policy_configured": {"$eq": True}},
-                    {"$or": permitted_conditions},
-                ]
-            }
+            where_conditions: list[dict] = [
+                {"access_policy_configured": {"$eq": True}},
+                {"$or": permitted_conditions},
+            ]
+            if scoped_doc_id is not None:
+                where_conditions.append({"document_id": {"$eq": scoped_doc_id}})
+
+            where_filter = {"$and": where_conditions}
 
             exact_pool_max = 5000
             use_exact_hybrid = (
@@ -750,6 +942,7 @@ class ChromaVectorStore:
                             or not isinstance(chunk_id, str)
                             or not chunk_id.strip()
                             or chunk_id != record_id
+                            or (scoped_doc_id is not None and document_id != scoped_doc_id)
                         ):
                             invalid_candidate_count += 1
                             continue
@@ -797,6 +990,7 @@ class ChromaVectorStore:
                             similarities,
                             dense_limit=dense_limit,
                             lexical_limit=lexical_limit,
+                            sources=[meta.get("source") for meta in valid_metas],
                         )
                         for idx in selected_indices:
                             sim = float(similarities[idx])
@@ -861,6 +1055,7 @@ class ChromaVectorStore:
                         or not isinstance(chunk_id, str)
                         or not chunk_id.strip()
                         or chunk_id != record_id
+                        or (scoped_doc_id is not None and document_id != scoped_doc_id)
                     ):
                         invalid_candidate_count += 1
                         continue
@@ -901,9 +1096,13 @@ class ChromaVectorStore:
 
             if self.reranker is not None and authorized:
                 try:
+                    reranker_passages = [
+                        _format_reranker_passage(chunk.content, chunk.metadata)
+                        for chunk in authorized
+                    ]
                     reranker_scores = self.reranker.score(
                         query.strip(),
-                        [chunk.content for chunk in authorized],
+                        reranker_passages,
                     )
 
                     if (

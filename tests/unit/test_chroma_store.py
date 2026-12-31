@@ -1219,3 +1219,291 @@ def test_ordinary_short_question_is_not_flagged_exhaustive():
     assert is_exhaustive_query(
         "List every requirement from REQ-9, including numbered sub-requirements, in order."
     ) is True
+
+
+def test_filename_matching_improves_hybrid_selection_and_prefixes_reranker(tmp_path):
+    """Filename tokens rescue matching docs into the pool and prefix reranker input only."""
+    dim = 4
+
+    class FlatEmbeddings:
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [0.0, 1.0, 0.0, 0.0]
+
+    class PrefixAwareReranker:
+        def __init__(self):
+            self.received = []
+
+        def score(self, _query, passages):
+            self.received = list(passages)
+            return [
+                4.5 if ("Document: Alex Rivera ML Engineer Resume" in p and "Python" in p) else -8.0
+                for p in passages
+            ]
+
+    reranker = PrefixAwareReranker()
+    vector_store = ChromaVectorStore(
+        embedding_provider=FlatEmbeddings(),
+        settings=make_settings(
+            tmp_path,
+            embedding_dimension=dim,
+            local_reranker_score_threshold=-5.0,
+        ),
+        reranker=reranker,
+    )
+
+    filler = []
+    for i in range(60):
+        ch = make_chunk(
+            chunk_id=f"filler-{i}",
+            document_id="doc-filler",
+            owner_id="alice",
+            content=f"General policy paragraph {i}.",
+        )
+        ch.metadata["source"] = "general_policy_manual.pdf"
+        filler.append(ch)
+
+    resume_chunk = make_chunk(
+        chunk_id="resume-skills",
+        document_id="doc-resume",
+        owner_id="alice",
+        content="Technical skills: Python, PyTorch, FastAPI, Docker.",
+    )
+    resume_chunk.metadata["source"] = "Alex_Rivera-ML_Engineer_Resume.pdf"
+
+    vector_store.add_chunks([*filler, resume_chunk])
+    results = vector_store.search(
+        "What technical skills are listed in my resume?",
+        UserPrincipal(user_id="alice"),
+        top_k=5,
+    )
+
+    assert len(results) == 1
+    assert results[0].metadata["chunk_id"] == "resume-skills"
+    # Stored content must remain unmodified (no "Document:" prefix leaked).
+    assert results[0].content == "Technical skills: Python, PyTorch, FastAPI, Docker."
+    assert any(
+        p.startswith("Document: Alex Rivera ML Engineer Resume\n")
+        for p in reranker.received
+    )
+
+
+def test_generic_filename_words_and_runbook_handbook_behave_generically(tmp_path):
+    """Distinctive terms (handbook, runbook) help; generic words (final, pdf) do not."""
+    from app.retrieval.chroma_store import _normalize_source_filename, _select_hybrid_indices
+
+    assert _normalize_source_filename("ops-incident_runbook.v2.md") == "ops incident runbook v2"
+    assert _normalize_source_filename("C:\\Users\\demo\\team_handbook.pdf") == "team handbook"
+
+    docs = [
+        "Quarterly update notes.",
+        "Restart gateway service on timeout.",
+        "Escalation hours are Monday to Friday.",
+    ]
+    sources = [
+        "final_document.pdf",
+        "incident_runbook.md",
+        "operations_handbook.pdf",
+    ]
+    sims = __import__("numpy").asarray([0.1, 0.1, 0.1], dtype=__import__("numpy").float32)
+
+    rb = _select_hybrid_indices(
+        "What is in the runbook?", docs, sims, dense_limit=0, lexical_limit=1, sources=sources
+    )
+    hb = _select_hybrid_indices(
+        "Check the handbook", docs, sims, dense_limit=0, lexical_limit=1, sources=sources
+    )
+    generic = _select_hybrid_indices(
+        "What is in the final document pdf?",
+        docs,
+        sims,
+        dense_limit=0,
+        lexical_limit=3,
+        sources=sources,
+    )
+    assert rb == [1]
+    assert hb == [2]
+    assert generic == []
+
+
+def test_unauthorized_filename_match_never_leaks_or_bypasses_threshold(tmp_path):
+    """Unauthorized matching filenames never enter reranking; low-score matches still abstain."""
+    dim = 4
+
+    class FlatEmbeddings:
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [1.0, 0.0, 0.0, 0.0]
+
+    class RejectingReranker:
+        def __init__(self):
+            self.received = []
+
+        def score(self, _query, passages):
+            self.received = list(passages)
+            return [-9.5 for _ in passages]
+
+    reranker = RejectingReranker()
+    vector_store = ChromaVectorStore(
+        embedding_provider=FlatEmbeddings(),
+        settings=make_settings(
+            tmp_path,
+            embedding_dimension=dim,
+            local_reranker_score_threshold=-5.0,
+        ),
+        reranker=reranker,
+    )
+
+    chunks = []
+    for i in range(55):
+        ch = make_chunk(
+            chunk_id=f"a-{i}",
+            document_id="doc-a",
+            owner_id="alice",
+            roles=(),
+            content=f"Standard procedure text {i}.",
+        )
+        ch.metadata["source"] = "team_handbook.pdf"
+        chunks.append(ch)
+
+    secret = make_chunk(
+        chunk_id="bob-resume",
+        document_id="doc-bob",
+        owner_id="bob",
+        roles=(),
+        content="Bob confidential resume content.",
+    )
+    secret.metadata["source"] = "Bob_Resume.pdf"
+
+    alice_resume = make_chunk(
+        chunk_id="alice-resume",
+        document_id="doc-alice-resume",
+        owner_id="alice",
+        roles=(),
+        content="Alice profile details.",
+    )
+    alice_resume.metadata["source"] = "Alice_Resume.pdf"
+
+    vector_store.add_chunks([*chunks, secret, alice_resume])
+    results = vector_store.search(
+        "What is the cafeteria menu in the resume?",
+        UserPrincipal(user_id="alice"),
+        top_k=5,
+    )
+
+    # Below threshold must still abstain even though Alice's filename matched "resume".
+    assert results == []
+    # Bob's private resume must never reach the reranker.
+    assert all("Bob Resume" not in p and "Bob confidential" not in p for p in reranker.received)
+
+
+def test_document_id_filter_scopes_search_and_blocks_unauthorized_access(tmp_path):
+    """Explicit document_id restricts candidates, preserves global mode, and enforces auth."""
+    from app.retrieval.chroma_store import (
+        DocumentAccessDeniedError,
+        DocumentNotFoundError,
+    )
+
+    dim = 4
+
+    class UnitEmbeddings:
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [1.0, 0.0, 0.0, 0.0]
+
+    vector_store = ChromaVectorStore(
+        embedding_provider=UnitEmbeddings(),
+        settings=make_settings(tmp_path, embedding_dimension=dim, relevance_threshold=0.50),
+    )
+
+    doc_a = make_chunk(
+        chunk_id="a-1",
+        document_id="doc-alice-1",
+        owner_id="alice",
+        roles=(),
+        content="Alice document one content.",
+    )
+    doc_a2 = make_chunk(
+        chunk_id="a-2",
+        document_id="doc-alice-2",
+        owner_id="alice",
+        roles=(),
+        content="Alice document two content.",
+    )
+    doc_b = make_chunk(
+        chunk_id="b-1",
+        document_id="doc-bob-secret",
+        owner_id="bob",
+        roles=(),
+        content="Bob confidential content.",
+    )
+    vector_store.add_chunks([doc_a, doc_a2, doc_b])
+
+    alice = UserPrincipal(user_id="alice")
+    # Global retrieval returns both Alice documents, never Bob's.
+    global_hits = vector_store.search("content", alice, top_k=5)
+    assert {c.metadata["document_id"] for c in global_hits} == {"doc-alice-1", "doc-alice-2"}
+
+    # Scoped retrieval returns ONLY doc-alice-1.
+    scoped_hits = vector_store.search("content", alice, top_k=5, document_id="doc-alice-1")
+    assert [c.metadata["document_id"] for c in scoped_hits] == ["doc-alice-1"]
+
+    # Unauthorized document selection fails closed with DocumentAccessDeniedError.
+    with pytest.raises(DocumentAccessDeniedError):
+        vector_store.search("content", alice, top_k=5, document_id="doc-bob-secret")
+
+    # Non-existent document selection raises DocumentNotFoundError.
+    with pytest.raises(DocumentNotFoundError):
+        vector_store.search("content", alice, top_k=5, document_id="does-not-exist")
+
+
+def test_get_authorized_document_chunks_orders_compact_doc_and_enforces_limit(tmp_path):
+    from app.retrieval.chroma_store import DocumentAccessDeniedError
+
+    dim = 4
+
+    class UnitEmbeddings:
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [1.0, 0.0, 0.0, 0.0]
+
+    vector_store = ChromaVectorStore(
+        embedding_provider=UnitEmbeddings(),
+        settings=make_settings(tmp_path, embedding_dimension=dim),
+    )
+
+    chunks = []
+    for idx in (2, 0, 1):
+        ch = make_chunk(
+            chunk_id=f"r-{idx}",
+            document_id="doc-resume",
+            owner_id="alice",
+            roles=(),
+            content=f"Resume part {idx}.",
+        )
+        ch.metadata["page_number"] = 1
+        ch.metadata["chunk_index"] = idx
+        chunks.append(ch)
+    vector_store.add_chunks(chunks)
+
+    alice = UserPrincipal(user_id="alice")
+    bob = UserPrincipal(user_id="bob")
+
+    ordered = vector_store.get_authorized_document_chunks("doc-resume", alice, max_chunks=10)
+    assert [c.metadata["chunk_index"] for c in ordered] == [0, 1, 2]
+    assert all(c.score_type == "document_scope" for c in ordered)
+
+    # Exceeding max_chunks returns [] (does not dump large docs).
+    assert vector_store.get_authorized_document_chunks("doc-resume", alice, max_chunks=2) == []
+
+    # Unauthorized caller is rejected.
+    with pytest.raises(DocumentAccessDeniedError):
+        vector_store.get_authorized_document_chunks("doc-resume", bob)
