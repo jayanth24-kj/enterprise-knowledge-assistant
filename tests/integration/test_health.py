@@ -25,6 +25,7 @@ def test_health_endpoint():
 
     assert data["status"] == "healthy"
     assert data["environment"] == "development"
+    assert data["version"] == "1.0.0"
 
 
 def test_openapi_endpoint():
@@ -35,6 +36,7 @@ def test_openapi_endpoint():
     data = response.json()
 
     assert data["info"]["title"] == "Enterprise Knowledge Assistant"
+    assert data["info"]["version"] == "1.0.0"
     assert "/health" in data["paths"]
 
 
