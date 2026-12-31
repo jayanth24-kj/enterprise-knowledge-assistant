@@ -862,3 +862,167 @@ def test_workflow_does_not_expand_heading_for_unrelated_words_with_sub_id(princi
     )
     retrieval.expand_authorized_neighbors.assert_not_called()
     retrieval.expand_orphaned_heading_neighbors.assert_not_called()
+
+
+def test_workflow_commentary_request_uses_bounded_expanded_budget(principal):
+    anchor = RetrievedChunk(
+        content=(
+            "(7) ACCOUNT MANAGEMENT | PRIVILEGED USER ACCOUNTS\n"
+            "(a) Establish privileged user accounts;"
+        ),
+        metadata={
+            "document_id": "doc-nist",
+            "source": "NIST.SP.800-53r5.pdf",
+            "file_type": "pdf",
+            "chunk_id": "p48-3",
+            "page_number": 48,
+            "chunk_index": 3,
+        },
+        distance=0.3,
+        relevance_score=0.86,
+        score_type="reranker_logit",
+    )
+    retrieval = Mock()
+    retrieval.search.return_value = [anchor]
+    retrieval.expand_authorized_neighbors.return_value = [anchor]
+    answer_generator = Mock(return_value=("Discussion and related controls [S1].", []))
+
+    query = "For AC-2(7) Privileged User Accounts, show the discussion and related controls."
+    result = execute_rag_workflow(
+        query,
+        principal,
+        5,
+        retrieval,
+        object(),
+        Mock(return_value=object()),
+        answer_generator,
+    )
+
+    assert result["status"] == "answered"
+    retrieval.expand_authorized_neighbors.assert_called_once_with(
+        query,
+        [anchor],
+        principal,
+        max_expansion=4,
+    )
+
+
+def test_workflow_routes_subsection_inventory_separately(principal):
+    anchor = RetrievedChunk(
+        content="POL-1 ACCESS GOVERNANCE\na. Establish accounts;",
+        metadata={
+            "document_id": "doc-pol",
+            "source": "policy.pdf",
+            "file_type": "pdf",
+            "chunk_id": "p10-0",
+            "page_number": 10,
+            "chunk_index": 0,
+        },
+        distance=0.2,
+        relevance_score=2.0,
+        score_type="reranker_logit",
+    )
+    child = RetrievedChunk(
+        content="(1) ACCESS GOVERNANCE | AUTOMATED PROVISIONING",
+        metadata=dict(anchor.metadata, chunk_id="p11-0", page_number=11),
+        distance=1.0,
+        relevance_score=0.0,
+        score_type="section_inventory",
+    )
+    retrieval = Mock()
+    retrieval.search.return_value = [anchor]
+    retrieval.collect_section_subsection_inventory.return_value = [anchor, child]
+    answer_generator = Mock(return_value=("POL-1(1) Automated Provisioning [S2]", []))
+
+    query = "Enumerate every POL-1 Access Governance control enhancement in order."
+    result = execute_rag_workflow(
+        query,
+        principal,
+        5,
+        retrieval,
+        object(),
+        Mock(return_value=object()),
+        answer_generator,
+    )
+
+    assert result["status"] == "answered"
+    retrieval.collect_section_subsection_inventory.assert_called_once_with(
+        query,
+        [anchor],
+        principal,
+    )
+    retrieval.expand_authorized_neighbors.assert_not_called()
+    assert [c.metadata["chunk_id"] for c in answer_generator.call_args[0][1]] == [
+        "p10-0",
+        "p11-0",
+    ]
+
+
+def test_workflow_propagates_truncated_inventory_notice(principal):
+    from app.retrieval.chroma_store import SectionInventoryResult
+
+    anchor = RetrievedChunk(
+        content="POL-1 ACCESS GOVERNANCE\na. Establish accounts;",
+        metadata={
+            "document_id": "doc-pol",
+            "source": "policy.pdf",
+            "file_type": "pdf",
+            "chunk_id": "p10-0",
+            "page_number": 10,
+            "chunk_index": 0,
+        },
+        distance=0.2,
+        relevance_score=2.0,
+        score_type="reranker_logit",
+    )
+    retrieval = Mock()
+    retrieval.search.return_value = [anchor]
+    retrieval.collect_section_subsection_inventory_with_status.return_value = (
+        SectionInventoryResult(
+            chunks=[anchor],
+            complete=False,
+            truncated=True,
+            truncation_reason="max_scan_pages",
+            scanned_chunks=12,
+            stop_boundary_found=False,
+        )
+    )
+    answer_generator = Mock(return_value=("Inventory may be incomplete [S1].", []))
+
+    execute_rag_workflow(
+        "Enumerate every POL-1 enhancement in order.",
+        principal,
+        5,
+        retrieval,
+        object(),
+        Mock(return_value=object()),
+        answer_generator,
+    )
+
+    kwargs = answer_generator.call_args.kwargs
+    assert "context_note" in kwargs
+    assert "max_scan_pages" in kwargs["context_note"]
+    assert "incomplete" in kwargs["context_note"].lower()
+
+    # Complete inventory does NOT pass a truncation context_note.
+    retrieval.collect_section_subsection_inventory_with_status.return_value = (
+        SectionInventoryResult(
+            chunks=[anchor],
+            complete=True,
+            truncated=False,
+            truncation_reason=None,
+            scanned_chunks=4,
+            stop_boundary_found=True,
+        )
+    )
+    answer_generator.reset_mock()
+    execute_rag_workflow(
+        "Enumerate every POL-1 enhancement in order.",
+        principal,
+        5,
+        retrieval,
+        object(),
+        Mock(return_value=object()),
+        answer_generator,
+    )
+    assert "context_note" not in answer_generator.call_args.kwargs

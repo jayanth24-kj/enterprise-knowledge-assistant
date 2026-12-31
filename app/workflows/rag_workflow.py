@@ -13,8 +13,14 @@ from app.core.text_normalization import (
     extract_orphaned_trailing_heading,
     heading_matches_query,
     is_exhaustive_query,
+    requests_section_commentary,
+    requests_subsection_inventory,
 )
-from app.retrieval.chroma_store import RetrievedChunk, _has_identifier_heading
+from app.retrieval.chroma_store import (
+    RetrievedChunk,
+    SectionInventoryResult,
+    _has_identifier_heading,
+)
 from app.services.rag_service import INSUFFICIENT_EVIDENCE_MARKER
 from app.tools.langchain_tools import create_document_tools
 
@@ -70,6 +76,7 @@ class RAGWorkflowState(TypedDict, total=False):
     top_k: int
     document_id: str | None
     chunks: list[RetrievedChunk]
+    context_note: str | None
     status: str
     answer: str
     sources: list[dict]
@@ -116,6 +123,7 @@ def execute_rag_workflow(
             scoped_doc_id is not None
             and callable(getattr(retrieval_service, "get_authorized_document_chunks", None))
         )
+        context_note: str | None = None
         if can_load_compact and (
             not chunks
             or (_is_broad_scoped_query(state["query"]) and len(chunks) < state["top_k"])
@@ -130,46 +138,93 @@ def execute_rag_workflow(
             )
             if compact_chunks:
                 chunks = compact_chunks
-        elif (
-            chunks
-            and callable(getattr(retrieval_service, "expand_authorized_neighbors", None))
-        ):
-            if is_exhaustive_query(state["query"]):
-                chunks = retrieval_service.expand_authorized_neighbors(
-                    state["query"],
-                    chunks,
-                    state["principal"],
+        elif chunks:
+            if requests_subsection_inventory(state["query"]):
+                status_collector = getattr(
+                    retrieval_service,
+                    "collect_section_subsection_inventory_with_status",
+                    None,
                 )
-            elif _has_matching_identifier_anchor(state["query"], chunks):
-                chunks = retrieval_service.expand_authorized_neighbors(
-                    state["query"],
-                    chunks,
-                    state["principal"],
-                    max_expansion=2,
+                plain_collector = getattr(
+                    retrieval_service,
+                    "collect_section_subsection_inventory",
+                    None,
                 )
-            if _has_orphaned_heading_candidate(state["query"], chunks) and callable(
-                getattr(retrieval_service, "expand_orphaned_heading_neighbors", None)
-            ):
-                expanded = retrieval_service.expand_orphaned_heading_neighbors(
-                    state["query"],
-                    chunks,
-                    state["principal"],
-                    max_per_anchor=2,
-                )
-                if isinstance(expanded, list):
-                    chunks = expanded
-        return {"chunks": chunks}
+                inv_result = None
+                if callable(status_collector):
+                    candidate = status_collector(
+                        state["query"],
+                        chunks,
+                        state["principal"],
+                    )
+                    if isinstance(candidate, SectionInventoryResult):
+                        inv_result = candidate
+                if inv_result is not None:
+                    chunks = inv_result.chunks
+                    if inv_result.truncated:
+                        reason = inv_result.truncation_reason or "configured limit"
+                        context_note = (
+                            "Completeness notice: Section inventory scanning stopped at "
+                            f"the configured limit ({reason}) before reaching the next "
+                            "parent section heading. This list may be incomplete; "
+                            "explicitly disclose that the inventory may be incomplete "
+                            "and do not claim it is exhaustive."
+                        )
+                elif callable(plain_collector):
+                    inventory = plain_collector(
+                        state["query"],
+                        chunks,
+                        state["principal"],
+                    )
+                    if isinstance(inventory, list) and inventory:
+                        chunks = inventory
+            elif callable(getattr(retrieval_service, "expand_authorized_neighbors", None)):
+                if is_exhaustive_query(state["query"]):
+                    chunks = retrieval_service.expand_authorized_neighbors(
+                        state["query"],
+                        chunks,
+                        state["principal"],
+                    )
+                elif _has_matching_identifier_anchor(state["query"], chunks):
+                    anchor_expansion = 4 if requests_section_commentary(state["query"]) else 2
+                    chunks = retrieval_service.expand_authorized_neighbors(
+                        state["query"],
+                        chunks,
+                        state["principal"],
+                        max_expansion=anchor_expansion,
+                    )
+                if _has_orphaned_heading_candidate(state["query"], chunks) and callable(
+                    getattr(retrieval_service, "expand_orphaned_heading_neighbors", None)
+                ):
+                    expanded = retrieval_service.expand_orphaned_heading_neighbors(
+                        state["query"],
+                        chunks,
+                        state["principal"],
+                        max_per_anchor=2,
+                    )
+                    if isinstance(expanded, list):
+                        chunks = expanded
+        return {"chunks": chunks, "context_note": context_note}
 
     def route_on_evidence(state: RAGWorkflowState) -> str:
         return "answer" if state.get("chunks") else "abstain"
 
     def prepare_grounded_answer(state: RAGWorkflowState) -> dict:
         model = model_factory(settings)
-        answer, sources = answer_generator(
-            state["query"],
-            state["chunks"],
-            model,
-        )
+        context_note = state.get("context_note")
+        if context_note:
+            answer, sources = answer_generator(
+                state["query"],
+                state["chunks"],
+                model,
+                context_note=context_note,
+            )
+        else:
+            answer, sources = answer_generator(
+                state["query"],
+                state["chunks"],
+                model,
+            )
 
         if answer.strip() == INSUFFICIENT_EVIDENCE_MARKER:
             return {

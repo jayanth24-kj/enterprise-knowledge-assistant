@@ -49,10 +49,69 @@ _EXHAUSTIVE_PATTERNS = (
     ),
 )
 
+_COMMENTARY_PATTERNS = (
+    re.compile(
+        r"\b(?:discussion|rationale|related\s+controls?|references?|notes?)\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+def requests_section_commentary(query: str) -> bool:
+    """Return True when a query explicitly asks for discussion or related-control commentary."""
+    if not isinstance(query, str) or not query.strip():
+        return False
+    return any(pattern.search(query) for pattern in _COMMENTARY_PATTERNS)
+
+
+_SUBSECTION_INVENTORY_PATTERNS = (
+    re.compile(
+        r"\b(?:list|enumerate|show|give|provide|include|return|extract|identify|inventory)\b"
+        r".{0,45}\b(?:all|every|each|complete|full|entire)\b"
+        r".{0,60}\b(?:enhancements?|sub-?controls?|sub-?sections?|child\s+sections?|"
+        r"numbered\s+(?:requirements?|items?|clauses?|sub-?sections?|entries))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:all|every)\b.{0,60}\b(?:enhancements?|sub-?controls?|sub-?sections?|"
+        r"child\s+sections?|numbered\s+(?:requirements?|items?|clauses?|sub-?sections?|entries))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:complete|full|exhaustive)\s+(?:list|inventory|catalog)\s+of\b"
+        r".{0,60}\b(?:enhancements?|sub-?controls?|sub-?sections?|child\s+sections?|"
+        r"numbered\s+(?:requirements?|items?|clauses?|sub-?sections?|entries))\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+def requests_subsection_inventory(query: str) -> bool:
+    """Return True when a query asks to enumerate all child sections or enhancements."""
+    if not isinstance(query, str) or not query.strip():
+        return False
+    return any(pattern.search(query) for pattern in _SUBSECTION_INVENTORY_PATTERNS)
+
 
 def extract_identifiers(text: str) -> set[str]:
     """Extract standalone compound alphanumeric identifiers (lowercased)."""
     return {match.group(0).casefold() for match in _COMPOUND_IDENTIFIER.finditer(text)}
+
+
+_NAMED_SECTION_ID = re.compile(
+    r"(?<![A-Za-z0-9])\b(section|chapter|article|part)\s+(\d+)(?!(?:\.\d|\d|\())",
+    re.IGNORECASE,
+)
+
+
+def extract_named_section_identifiers(text: str) -> set[str]:
+    """Extract canonical non-compound section identifiers (e.g. 'section 4', 'chapter 3')."""
+    if not isinstance(text, str) or not text.strip():
+        return set()
+    return {
+        f"{match.group(1).casefold()} {match.group(2)}"
+        for match in _NAMED_SECTION_ID.finditer(text)
+    }
 
 
 _TRAILING_HEADING_TERMINATORS = re.compile(

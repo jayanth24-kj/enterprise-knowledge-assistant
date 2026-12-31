@@ -38,6 +38,8 @@ def generate_grounded_answer(
     query: str,
     chunks: list[RetrievedChunk],
     model: Any,
+    *,
+    context_note: str | None = None,
 ) -> tuple[str, list[dict]]:
     """
     Generate an answer using only the supplied authorized retrieval results.
@@ -96,6 +98,8 @@ def generate_grounded_answer(
         raise RAGAnswerError("No usable retrieved passages were supplied.")
 
     context = "\n\n---\n\n".join(context_parts)
+    if context_note and context_note.strip():
+        context = f"{context_note.strip()}\n\n---\n\n{context}"
 
     messages = [
         (
@@ -127,7 +131,10 @@ def generate_grounded_answer(
                 "explicitly that the full evidence is missing from the supplied "
                 "passages; never present incomplete evidence as complete and "
                 "never infer missing requirements from headings or summary "
-                "tables."
+                "tables. If a completeness notice indicates scanning stopped at "
+                "a configured bound before the next parent section, explicitly "
+                "disclose that the inventory may be incomplete and do not claim "
+                "it is exhaustive."
             ),
         ),
         (

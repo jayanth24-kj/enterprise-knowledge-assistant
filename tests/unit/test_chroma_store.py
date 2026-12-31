@@ -2207,3 +2207,984 @@ def test_expand_authorized_neighbors_multi_identifier_round_robin_and_auth(tmp_p
     assert "pol1-2" in full_ids
     assert "pol2-2" not in full_ids
     assert all("Unauthorized" not in c.content for c in expanded_full)
+
+
+def test_requests_section_commentary_intent_detection():
+    from app.core.text_normalization import requests_section_commentary
+
+    assert requests_section_commentary("Return the complete discussion and related controls.")
+    assert requests_section_commentary("Include rationale and references for AC-2(7).")
+    assert requests_section_commentary("Show any explanatory notes for section 4.2.")
+    assert not requests_section_commentary("What does AC-2(7) Privileged User Accounts require?")
+    assert not requests_section_commentary("When is the Knowledge Operations desk open?")
+    assert not requests_section_commentary("   ")
+
+
+def test_expand_authorized_neighbors_commentary_and_boundary(tmp_path):
+    dim = 4
+
+    class UnitEmbeddings:
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [1.0, 0.0, 0.0, 0.0]
+
+    store = ChromaVectorStore(
+        embedding_provider=UnitEmbeddings(),
+        settings=make_settings(tmp_path, embedding_dimension=dim),
+    )
+    alice = UserPrincipal(user_id="alice")
+    specs = [
+        (
+            "p48-3",
+            48,
+            3,
+            "alice",
+            "Related Controls: AC-16.\n"
+            "(7) ACCOUNT MANAGEMENT | PRIVILEGED USER ACCOUNTS\n"
+            "(a) Establish privileged user accounts;\n"
+            "(b) Monitor privileged role assignments;\n"
+            "(c) Monitor changes to roles or attributes; and",
+        ),
+        (
+            "p48-4",
+            48,
+            4,
+            "alice",
+            "(d) Revoke access when privileged role or attribute assignments are no longer "
+            "appropriate.",
+        ),
+        (
+            "p49-0",
+            49,
+            0,
+            "alice",
+            "ACME STANDARD, REV. 5   CONTROLS\n"
+            "_________________________________\n"
+            "CHAPTER THREE   PAGE 22\n"
+            "This publication is available free of charge from: https://example.org/doc\n\n"
+            "Discussion: Privileged roles allow security-relevant functions. A role-based "
+            "access scheme organizes permitted system access into roles. In",
+        ),
+        (
+            "p49-1",
+            49,
+            1,
+            "alice",
+            "contrast, an attribute-based access scheme uses attributes.\n"
+            "Related Controls: None.\n"
+            "(8) ACCOUNT MANAGEMENT | DYNAMIC ACCOUNT MANAGEMENT\n"
+            "Create, activate, manage, and deactivate accounts dynamically.",
+        ),
+        (
+            "p49-2",
+            49,
+            2,
+            "alice",
+            "Discussion: Approaches for dynamically managing accounts at runtime.",
+        ),
+    ]
+    chunks = []
+    for cid, page, idx, owner_id, text in specs:
+        ch = make_chunk(
+            chunk_id=cid,
+            document_id="doc-nist",
+            owner_id=owner_id,
+            roles=(),
+            content=text,
+        )
+        ch.metadata["page_number"] = page
+        ch.metadata["chunk_index"] = idx
+        chunks.append(ch)
+    store.add_chunks(chunks)
+
+    from app.retrieval.chroma_store import RetrievedChunk
+
+    anchor = RetrievedChunk(
+        content=specs[0][4],
+        metadata=chunks[0].metadata,
+        distance=0.2,
+        relevance_score=0.86,
+        score_type="reranker_logit",
+    )
+
+    # Commentary query pulls (d), complete Discussion, and Related Controls,
+    # then stops before AC-2(8)'s discussion chunk (p49-2).
+    commentary = store.expand_authorized_neighbors(
+        "Retrieve AC-2(7) Privileged User Accounts including complete discussion "
+        "and related controls.",
+        [anchor],
+        alice,
+        max_expansion=4,
+        max_total=10,
+    )
+    assert [c.metadata["chunk_id"] for c in commentary] == [
+        "p48-3",
+        "p48-4",
+        "p49-0",
+        "p49-1",
+    ]
+    assert "Revoke access" in commentary[1].content
+    assert "Discussion:" in commentary[2].content
+    assert "Related Controls: None." in commentary[3].content
+    assert all("dynamically managing accounts at runtime" not in c.content for c in commentary)
+
+    # Ordinary requirement query preserves existing behavior and stops before Discussion.
+    ordinary = store.expand_authorized_neighbors(
+        "What does AC-2(7) Privileged User Accounts require?",
+        [anchor],
+        alice,
+        max_expansion=4,
+        max_total=10,
+    )
+    assert [c.metadata["chunk_id"] for c in ordinary] == ["p48-3", "p48-4"]
+
+
+def test_expand_authorized_neighbors_commentary_enforces_authorization(tmp_path):
+    dim = 4
+
+    class UnitEmbeddings:
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [1.0, 0.0, 0.0, 0.0]
+
+    store = ChromaVectorStore(
+        embedding_provider=UnitEmbeddings(),
+        settings=make_settings(tmp_path, embedding_dimension=dim),
+    )
+    alice = UserPrincipal(user_id="alice")
+    specs = [
+        (
+            "c0",
+            48,
+            0,
+            "alice",
+            "(7) ACCOUNT MANAGEMENT | PRIVILEGED USER ACCOUNTS\n(a) Monitor roles.",
+        ),
+        (
+            "c1",
+            48,
+            1,
+            "bob",
+            "Discussion: Unauthorized secret commentary.\nRelated Controls: None.",
+        ),
+    ]
+    chunks = []
+    for cid, page, idx, owner_id, text in specs:
+        ch = make_chunk(
+            chunk_id=cid,
+            document_id="doc-nist",
+            owner_id=owner_id,
+            roles=(),
+            content=text,
+        )
+        ch.metadata["page_number"] = page
+        ch.metadata["chunk_index"] = idx
+        chunks.append(ch)
+    store.add_chunks(chunks)
+
+    from app.retrieval.chroma_store import RetrievedChunk
+
+    anchor = RetrievedChunk(
+        content=specs[0][4],
+        metadata=chunks[0].metadata,
+        distance=0.2,
+        relevance_score=1.0,
+        score_type="reranker_logit",
+    )
+    expanded = store.expand_authorized_neighbors(
+        "Show AC-2(7) discussion and related controls.",
+        [anchor],
+        alice,
+        max_expansion=4,
+        max_total=10,
+    )
+    assert [c.metadata["chunk_id"] for c in expanded] == ["c0"]
+    assert all("Unauthorized" not in c.content for c in expanded)
+
+
+def test_requests_subsection_inventory_intent_detection():
+    from app.core.text_normalization import requests_subsection_inventory
+
+    assert requests_subsection_inventory(
+        "Enumerate every POL-1 Access Governance control enhancement in numerical order."
+    )
+    assert requests_subsection_inventory("List all sub-controls for SEC-4.")
+    assert requests_subsection_inventory("Provide a complete list of subsections in Section 3.")
+    assert requests_subsection_inventory("Show all numbered requirements under policy 2.")
+    # Ordinary, single-subsection, commentary, and base-list queries remain false.
+    assert not requests_subsection_inventory("What does POL-1(7) require?")
+    assert not requests_subsection_inventory("What does POL-1 Access Governance require?")
+    assert not requests_subsection_inventory(
+        "Retrieve POL-1(7) including complete discussion and related controls."
+    )
+    assert not requests_subsection_inventory(
+        "List every requirement from POL-1 (Access Governance), including all lettered "
+        "requirements."
+    )
+    assert not requests_subsection_inventory("   ")
+
+
+def test_collect_section_subsection_inventory_12_entries_across_5_pages(tmp_path):
+    dim = 4
+
+    class UnitEmbeddings:
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [1.0, 0.0, 0.0, 0.0]
+
+    store = ChromaVectorStore(
+        embedding_provider=UnitEmbeddings(),
+        settings=make_settings(tmp_path, embedding_dimension=dim),
+    )
+    alice = UserPrincipal(user_id="alice")
+    specs = [
+        ("p10-0", 10, 0, "POL-1 ACCESS GOVERNANCE\na. Establish accounts;"),
+        ("p10-1", 10, 1, "Discussion: General governance prose without child headings."),
+        ("p11-0", 11, 0, "(1) ACCESS GOVERNANCE | AUTOMATED PROVISIONING\nAutomate accounts."),
+        ("p11-1", 11, 1, "(2) ACCESS GOVERNANCE | TEMPORARY ACCOUNTS\nExpire temp accounts."),
+        ("p11-2", 11, 2, "(3) ACCESS GOVERNANCE | ACCOUNT REMOVAL\nDisable inactive accounts."),
+        ("p12-0", 12, 0, "(4) ACCESS GOVERNANCE | AUDIT ACTIONS\nLog account changes."),
+        (
+            "p12-1",
+            12,
+            1,
+            "(5) ACCESS GOVERNANCE | INACTIVITY LOGOUT\n[Withdrawn: Incorporated into POL-9.]",
+        ),
+        ("p12-2", 12, 2, "(6) ACCESS GOVERNANCE | DYNAMIC PRIVILEGES\nAdjust privileges."),
+        # Split heading/body across p13-0 and p13-1
+        (
+            "p13-0",
+            13,
+            0,
+            "Prior discussion note.\n(7) ACCESS GOVERNANCE | PRIVILEGED USERS",
+        ),
+        (
+            "p13-1",
+            13,
+            1,
+            "(a) Administer privileged roles; [Withdrawn: Revised in v2.]",
+        ),
+        ("p13-2", 13, 2, "(8) ACCESS GOVERNANCE | DYNAMIC ACCOUNTS\nManage runtime accounts."),
+        ("p13-3", 13, 3, "(9) ACCESS GOVERNANCE | SHARED ACCOUNTS\nRestrict shared logins."),
+        ("p14-0", 14, 0, "(10) ACCESS GOVERNANCE | CREDENTIAL ROTATION\nRotate credentials."),
+        ("p14-1", 14, 1, "(11) ACCESS GOVERNANCE | USAGE CONDITIONS\nDefine conditions."),
+        # Same chunk transitions from (12) into next parent section POL-2!
+        (
+            "p14-2",
+            14,
+            2,
+            "(12) ACCESS GOVERNANCE | ANOMALY MONITORING\nMonitor atypical usage.\n"
+            "POL-2 AUDIT LOGGING\n(1) AUDIT LOGGING | EXTRA CHILD\nMust be excluded.",
+        ),
+        ("p14-3", 14, 3, "(2) AUDIT LOGGING | SECOND CHILD\nAlso must be excluded."),
+    ]
+    chunks = []
+    for cid, page, idx, text in specs:
+        ch = make_chunk(
+            chunk_id=cid,
+            document_id="doc-pol",
+            owner_id="alice",
+            roles=(),
+            content=text,
+        )
+        ch.metadata["page_number"] = page
+        ch.metadata["chunk_index"] = idx
+        chunks.append(ch)
+    store.add_chunks(chunks)
+
+    from app.retrieval.chroma_store import RetrievedChunk
+
+    anchor = RetrievedChunk(
+        content=specs[0][3],
+        metadata=chunks[0].metadata,
+        distance=0.2,
+        relevance_score=2.0,
+        score_type="reranker_logit",
+    )
+    unrelated = RetrievedChunk(
+        content="Unrelated travel policy chunk.",
+        metadata={
+            "chunk_id": "unrel-1",
+            "document_id": "doc-other",
+            "page_number": 99,
+            "chunk_index": 0,
+        },
+        distance=0.3,
+        relevance_score=2.5,
+        score_type="reranker_logit",
+    )
+
+    result = store.collect_section_subsection_inventory(
+        "Enumerate every POL-1 Access Governance control enhancement in numerical order.",
+        [anchor, unrelated],
+        alice,
+        max_scan_pages=10,
+        max_scan_chunks=40,
+        max_results=20,
+    )
+    result_ids = [c.metadata["chunk_id"] for c in result]
+    combined = "\n".join(c.content for c in result)
+
+    # No duplicates, no unrelated chunk, no prose-only p10-1, no POL-2 tail p14-3.
+    assert len(result_ids) == len(set(result_ids))
+    assert "unrel-1" not in result_ids
+    assert "p10-1" not in result_ids
+    assert "p14-3" not in result_ids
+    assert "POL-2 AUDIT LOGGING" not in combined
+    assert "Must be excluded." not in combined
+
+    # All 12 child enhancements + withdrawn marker + split-chunk continuation preserved.
+    for num in range(1, 13):
+        assert f"({num}) ACCESS GOVERNANCE |" in combined
+    assert "Withdrawn: Incorporated into POL-9." in combined
+    assert "Administer privileged roles" in combined
+
+    # Exact page metadata preserved on collected chunks.
+    page_by_id = {c.metadata["chunk_id"]: c.metadata["page_number"] for c in result}
+    assert page_by_id["p10-0"] == 10
+    assert page_by_id["p11-0"] == 11
+    assert page_by_id["p12-1"] == 12
+    assert page_by_id["p13-1"] == 13
+    assert page_by_id["p14-2"] == 14
+
+
+def test_collect_section_subsection_inventory_auth_malformed_and_limits(tmp_path):
+    dim = 4
+
+    class UnitEmbeddings:
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [1.0, 0.0, 0.0, 0.0]
+
+    store = ChromaVectorStore(
+        embedding_provider=UnitEmbeddings(),
+        settings=make_settings(tmp_path, embedding_dimension=dim),
+    )
+    alice = UserPrincipal(user_id="alice")
+    specs = [
+        ("c0", 1, 0, "alice", "SEC-4 SECURITY RULES\na. Base rule;"),
+        ("c1", 1, 1, "alice", "(1) SECURITY RULES | ALLOWED ITEM ONE"),
+        ("c2", 1, 2, "bob", "(2) SECURITY RULES | UNAUTHORIZED SECRET"),
+        ("c3", 2, 0, "alice", "(3) SECURITY RULES | ALLOWED ITEM THREE"),
+        ("c4", 3, 0, "alice", "(4) SECURITY RULES | BEYOND PAGE LIMIT"),
+    ]
+    chunks = []
+    for cid, page, idx, owner_id, text in specs:
+        ch = make_chunk(
+            chunk_id=cid,
+            document_id="doc-sec",
+            owner_id=owner_id,
+            roles=(),
+            content=text,
+        )
+        ch.metadata["page_number"] = page
+        ch.metadata["chunk_index"] = idx
+        chunks.append(ch)
+    store.add_chunks(chunks)
+
+    from app.retrieval.chroma_store import RetrievedChunk
+
+    anchor = RetrievedChunk(
+        content=specs[0][4],
+        metadata=chunks[0].metadata,
+        distance=0.2,
+        relevance_score=1.0,
+        score_type="reranker_logit",
+    )
+    query = "List all enhancements for SEC-4 Security Rules."
+
+    # Authorization + page scan limit enforced.
+    limited = store.collect_section_subsection_inventory(
+        query,
+        [anchor],
+        alice,
+        max_scan_pages=2,
+        max_scan_chunks=10,
+        max_results=10,
+    )
+    limited_ids = [c.metadata["chunk_id"] for c in limited]
+    assert limited_ids == ["c0", "c1", "c3"]
+    assert all("UNAUTHORIZED" not in c.content for c in limited)
+
+    # max_results cap enforced.
+    capped = store.collect_section_subsection_inventory(
+        query,
+        [anchor],
+        alice,
+        max_scan_pages=5,
+        max_scan_chunks=10,
+        max_results=2,
+    )
+    assert [c.metadata["chunk_id"] for c in capped] == ["c0", "c1"]
+
+    # Malformed metadata from underlying store fails closed.
+    original_get = store.collection.get
+
+    def corrupt_get(**kwargs):
+        data = original_get(**kwargs)
+        bad_meta = dict(data["metadatas"][1], chunk_id="mismatched-id")
+        data["metadatas"] = [data["metadatas"][0], bad_meta, *data["metadatas"][2:]]
+        return data
+
+    store.collection.get = corrupt_get
+    try:
+        checked = store.collect_section_subsection_inventory(query, [anchor], alice)
+        assert "c1" not in [c.metadata["chunk_id"] for c in checked]
+    finally:
+        store.collection.get = original_get
+
+    # Invalid limits raise VectorStoreError.
+    with pytest.raises(VectorStoreError):
+        store.collect_section_subsection_inventory(
+            query, [anchor], alice, max_scan_pages=0
+        )
+    with pytest.raises(VectorStoreError):
+        store.collect_section_subsection_inventory(
+            query, [anchor], alice, max_results=True
+        )
+
+    # Ordinary query bypasses inventory collection completely.
+    untouched = store.collect_section_subsection_inventory(
+        "What does SEC-4 require?", [anchor], alice
+    )
+    assert untouched == [anchor]
+
+
+def test_collect_section_subsection_inventory_excludes_negated_next_parent_id(tmp_path):
+    dim = 4
+
+    class UnitEmbeddings:
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [1.0, 0.0, 0.0, 0.0]
+
+    store = ChromaVectorStore(
+        embedding_provider=UnitEmbeddings(),
+        settings=make_settings(tmp_path, embedding_dimension=dim),
+    )
+    alice = UserPrincipal(user_id="alice")
+    specs = [
+        ("p1-0", 1, 0, "POL-1 ACCESS CONTROL\na. Base rule;"),
+        ("p2-0", 2, 0, "(1) ACCESS CONTROL | CHILD ONE"),
+        ("p2-1", 2, 1, "POL-2 AUDIT POLICY\n(1) AUDIT POLICY | SHOULD BE EXCLUDED"),
+        ("p3-0", 3, 0, "(2) AUDIT POLICY | ALSO EXCLUDED"),
+    ]
+    chunks = []
+    for cid, page, idx, text in specs:
+        ch = make_chunk(
+            chunk_id=cid,
+            document_id="doc-pol",
+            owner_id="alice",
+            roles=(),
+            content=text,
+        )
+        ch.metadata["page_number"] = page
+        ch.metadata["chunk_index"] = idx
+        chunks.append(ch)
+    store.add_chunks(chunks)
+
+    from app.retrieval.chroma_store import RetrievedChunk
+
+    anchor = RetrievedChunk(
+        content=specs[0][3],
+        metadata=chunks[0].metadata,
+        distance=0.2,
+        relevance_score=2.0,
+        score_type="reranker_logit",
+    )
+    # Query explicitly mentions POL-2 in a negation clause.
+    result = store.collect_section_subsection_inventory_with_status(
+        "Enumerate every POL-1 Access Control enhancement; do not include POL-2.",
+        [anchor],
+        alice,
+    )
+    ids = [c.metadata["chunk_id"] for c in result.chunks]
+    combined = "\n".join(c.content for c in result.chunks)
+    assert ids == ["p1-0", "p2-0"]
+    assert "POL-2 AUDIT POLICY" not in combined
+    assert "SHOULD BE EXCLUDED" not in combined
+    assert result.complete is True
+    assert result.truncated is False
+    assert result.stop_boundary_found is True
+
+
+def test_child_heading_line_rejects_lettered_prose_and_accepts_valid_headings():
+    from app.retrieval.chroma_store import _is_child_heading_line
+
+    # Wrapped single-letter sentence-case prose must NOT match.
+    assert (
+        _is_child_heading_line(
+            "(d) Revoke access when privileged role assignments are no longer",
+            {"pol-1"},
+        )
+        is False
+    )
+    assert (
+        _is_child_heading_line(
+            "(a) Users must authenticate before accessing protected resources",
+            {"pol-1"},
+        )
+        is False
+    )
+
+    # Legitimate numeric, hierarchical, compound, and clearly formatted headings MUST match.
+    assert (
+        _is_child_heading_line("(1) ACCESS CONTROL | AUTOMATED PROVISIONING", {"pol-1"})
+        is True
+    )
+    assert _is_child_heading_line("(12) Account Monitoring", {"pol-1"}) is True
+    assert _is_child_heading_line("(A) GOVERNANCE POLICY", {"pol-1"}) is True
+    assert _is_child_heading_line("(b) SECURITY | ACCESS CONTROL", {"pol-1"}) is True
+    assert _is_child_heading_line("POL-1(3) DISABLE ACCOUNTS", {"pol-1"}) is True
+    assert _is_child_heading_line("4.2 Data Retention Schedule", {"pol-1"}) is True
+    assert _is_child_heading_line("POL-2(1) OTHER FAMILY", {"pol-1"}) is False
+
+
+def test_collect_section_subsection_inventory_truncation_reasons(tmp_path):
+    dim = 4
+
+    class UnitEmbeddings:
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [1.0, 0.0, 0.0, 0.0]
+
+    store = ChromaVectorStore(
+        embedding_provider=UnitEmbeddings(),
+        settings=make_settings(tmp_path, embedding_dimension=dim),
+    )
+    alice = UserPrincipal(user_id="alice")
+    specs = [
+        ("p1-0", 1, 0, "SEC-1 BASE SECTION\na. Base;"),
+        ("p1-1", 1, 1, "(1) BASE SECTION | ITEM ONE"),
+        ("p2-0", 2, 0, "(2) BASE SECTION | ITEM TWO"),
+        ("p3-0", 3, 0, "(3) BASE SECTION | ITEM THREE"),
+        ("p4-0", 4, 0, "SEC-2 NEXT SECTION\nEnd of SEC-1."),
+    ]
+    chunks = []
+    for cid, page, idx, text in specs:
+        ch = make_chunk(
+            chunk_id=cid,
+            document_id="doc-trunc",
+            owner_id="alice",
+            roles=(),
+            content=text,
+        )
+        ch.metadata["page_number"] = page
+        ch.metadata["chunk_index"] = idx
+        chunks.append(ch)
+    store.add_chunks(chunks)
+
+    from app.retrieval.chroma_store import RetrievedChunk
+
+    anchor = RetrievedChunk(
+        content=specs[0][3],
+        metadata=chunks[0].metadata,
+        distance=0.2,
+        relevance_score=1.5,
+        score_type="reranker_logit",
+    )
+    query = "List all enhancements for SEC-1 Base Section."
+
+    # 1. Complete inventory stops cleanly at SEC-2.
+    full = store.collect_section_subsection_inventory_with_status(
+        query, [anchor], alice, max_scan_pages=6, max_scan_chunks=20, max_results=10
+    )
+    assert full.complete is True
+    assert full.truncated is False
+    assert full.truncation_reason is None
+    assert full.stop_boundary_found is True
+    assert [c.metadata["chunk_id"] for c in full.chunks] == ["p1-0", "p1-1", "p2-0", "p3-0"]
+
+    # 2. Truncated by max_results.
+    by_results = store.collect_section_subsection_inventory_with_status(
+        query, [anchor], alice, max_scan_pages=6, max_scan_chunks=20, max_results=2
+    )
+    assert by_results.complete is False
+    assert by_results.truncated is True
+    assert by_results.truncation_reason == "max_results"
+
+    # 3. Truncated by max_scan_chunks.
+    by_chunks = store.collect_section_subsection_inventory_with_status(
+        query, [anchor], alice, max_scan_pages=6, max_scan_chunks=3, max_results=10
+    )
+    assert by_chunks.complete is False
+    assert by_chunks.truncated is True
+    assert by_chunks.truncation_reason == "max_scan_chunks"
+
+    # 4. Truncated by max_scan_pages.
+    by_pages = store.collect_section_subsection_inventory_with_status(
+        query, [anchor], alice, max_scan_pages=2, max_scan_chunks=20, max_results=10
+    )
+    assert by_pages.complete is False
+    assert by_pages.truncated is True
+    assert by_pages.truncation_reason == "max_scan_pages"
+
+
+def test_collect_section_subsection_inventory_anchor_auth_and_zero_fallback(tmp_path):
+    dim = 4
+
+    class UnitEmbeddings:
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [1.0, 0.0, 0.0, 0.0]
+
+    store = ChromaVectorStore(
+        embedding_provider=UnitEmbeddings(),
+        settings=make_settings(tmp_path, embedding_dimension=dim),
+    )
+    alice = UserPrincipal(user_id="alice")
+    bob = UserPrincipal(user_id="bob")
+
+    base_chunk = make_chunk(
+        chunk_id="a0",
+        document_id="doc-solo",
+        owner_id="alice",
+        roles=(),
+        content="SEC-9 SOLO POLICY\na. Only base rule, no child enhancements.",
+    )
+    base_chunk.metadata["page_number"] = 1
+    base_chunk.metadata["chunk_index"] = 0
+    store.add_chunks([base_chunk])
+
+    from app.retrieval.chroma_store import RetrievedChunk
+
+    anchor = RetrievedChunk(
+        content=base_chunk.content,
+        metadata=base_chunk.metadata,
+        distance=0.2,
+        relevance_score=1.5,
+        score_type="reranker_logit",
+    )
+    query = "List all enhancements for SEC-9 Solo Policy."
+
+    # Unauthorized anchor fails closed (empty list, never returns Bob's unauthorized anchor).
+    denied = store.collect_section_subsection_inventory_with_status(query, [anchor], bob)
+    assert denied.chunks == []
+    assert denied.complete is False
+
+    # Malformed anchor missing chunk_id fails closed.
+    bad_anchor = RetrievedChunk(
+        content=base_chunk.content,
+        metadata={"document_id": "doc-solo", "owner_id": "alice"},
+        distance=0.2,
+        relevance_score=1.5,
+    )
+    malformed = store.collect_section_subsection_inventory_with_status(
+        query, [bad_anchor], alice
+    )
+    assert malformed.chunks == []
+    assert malformed.complete is False
+
+    # Authorized anchor with zero child enhancements falls back cleanly.
+    solo = store.collect_section_subsection_inventory_with_status(query, [anchor], alice)
+    assert solo.chunks == [anchor]
+    assert solo.complete is True
+    assert solo.truncated is False
+
+
+def test_expand_authorized_neighbors_multi_anchor_commentary_stops_at_next_heading(tmp_path):
+    dim = 4
+
+    class UnitEmbeddings:
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [1.0, 0.0, 0.0, 0.0]
+
+    store = ChromaVectorStore(
+        embedding_provider=UnitEmbeddings(),
+        settings=make_settings(tmp_path, embedding_dimension=dim),
+    )
+    alice = UserPrincipal(user_id="alice")
+    specs = [
+        ("a0", 10, 0, "POL-1 POLICY ONE\na. First requirement."),
+        (
+            "a1",
+            10,
+            1,
+            "Discussion: Rationale for POL-1.\nPOL-2 POLICY TWO\nBase text of POL-2.",
+        ),
+        ("a2", 10, 2, "Discussion: Rationale for unrelated POL-2 that must NOT be pulled."),
+        ("b0", 20, 0, "POL-3 POLICY THREE\na. Third requirement."),
+        ("b1", 20, 1, "Discussion: Rationale for POL-3."),
+    ]
+    chunks = []
+    for cid, page, idx, text in specs:
+        ch = make_chunk(
+            chunk_id=cid,
+            document_id="doc-multi",
+            owner_id="alice",
+            roles=(),
+            content=text,
+        )
+        ch.metadata["page_number"] = page
+        ch.metadata["chunk_index"] = idx
+        chunks.append(ch)
+    store.add_chunks(chunks)
+
+    from app.retrieval.chroma_store import RetrievedChunk
+
+    by_id = {c.metadata["chunk_id"]: c for c in chunks}
+    initial = [
+        RetrievedChunk(
+            content=specs[0][3],
+            metadata=by_id["a0"].metadata,
+            distance=0.2,
+            relevance_score=1.0,
+            score_type="reranker_logit",
+        ),
+        RetrievedChunk(
+            content=specs[3][3],
+            metadata=by_id["b0"].metadata,
+            distance=0.2,
+            relevance_score=0.9,
+            score_type="reranker_logit",
+        ),
+    ]
+    expanded = store.expand_authorized_neighbors(
+        "Compare POL-1 Policy One and POL-3 Policy Three including their discussion.",
+        initial,
+        alice,
+        max_expansion=3,
+        max_total=10,
+    )
+    expanded_ids = [c.metadata["chunk_id"] for c in expanded]
+    assert "a1" in expanded_ids
+    assert "b1" in expanded_ids
+    assert "a2" not in expanded_ids
+
+
+def test_collect_section_inventory_named_sections_and_cross_references(tmp_path):
+    dim = 4
+
+    class UnitEmbeddings:
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [1.0, 0.0, 0.0, 0.0]
+
+    store = ChromaVectorStore(
+        embedding_provider=UnitEmbeddings(),
+        settings=make_settings(tmp_path, embedding_dimension=dim),
+    )
+    alice = UserPrincipal(user_id="alice")
+    specs = [
+        ("s4-0", 10, 0, "Section 4: Access Control\nOverview of policy rules."),
+        ("s4-1", 10, 1, "4.1 Account Provisioning\nFor details refer to\nSection 5 Auditing"),
+        ("s4-2", 11, 0, "4.2 Access Reviews\nRelated Controls:\nPOL-9 Retention"),
+        ("s4-3", 11, 1, "4.2.1 Quarterly Checks\nReview accounts quarterly."),
+        ("s5-0", 12, 0, "End of access policy.\nSection 5 Auditing\n5.1 Log Events"),
+        ("s5-1", 12, 1, "5.2 Retain Logs\nMust be excluded."),
+        ("c3-0", 20, 0, "CHAPTER 3 — OPERATIONS\nGeneral operations."),
+        ("c3-1", 20, 1, "3.1 Backup Schedule\nRun nightly backups."),
+        ("c3-2", 21, 0, "3.2 Restore Testing\nTest quarterly."),
+        ("c4-0", 21, 1, "CHAPTER 4: GOVERNANCE\n4.1 Board Oversight"),
+    ]
+    chunks = []
+    for cid, page, idx, text in specs:
+        ch = make_chunk(
+            chunk_id=cid,
+            document_id="doc-named",
+            owner_id="alice",
+            roles=(),
+            content=text,
+        )
+        ch.metadata["page_number"] = page
+        ch.metadata["chunk_index"] = idx
+        chunks.append(ch)
+    store.add_chunks(chunks)
+
+    from app.retrieval.chroma_store import RetrievedChunk
+
+    by_id = {c.metadata["chunk_id"]: c for c in chunks}
+
+    # Section 4 includes 4.1, 4.2, 4.2.1, ignores wrapped cross-references,
+    # and stops cleanly before Section 5.
+    sec4_anchor = RetrievedChunk(
+        content=specs[0][3],
+        metadata=by_id["s4-0"].metadata,
+        distance=0.2,
+        relevance_score=2.0,
+        score_type="reranker_logit",
+    )
+    sec4 = store.collect_section_subsection_inventory_with_status(
+        "Enumerate all subsections of Section 4.",
+        [sec4_anchor],
+        alice,
+    )
+    sec4_ids = [c.metadata["chunk_id"] for c in sec4.chunks]
+    sec4_text = "\n".join(c.content for c in sec4.chunks)
+    assert sec4_ids == ["s4-0", "s4-1", "s4-2", "s4-3"]
+    assert "4.1 Account Provisioning" in sec4_text
+    assert "4.2 Access Reviews" in sec4_text
+    assert "4.2.1 Quarterly Checks" in sec4_text
+    assert "5.1 Log Events" not in sec4_text
+    assert "Must be excluded." not in sec4_text
+    assert sec4.complete is True
+    assert sec4.stop_boundary_found is True
+
+    # Chapter 3 handles em-dash capitalization and stops before Chapter 4.
+    ch3_anchor = RetrievedChunk(
+        content=specs[6][3],
+        metadata=by_id["c3-0"].metadata,
+        distance=0.2,
+        relevance_score=2.0,
+        score_type="reranker_logit",
+    )
+    ch3 = store.collect_section_subsection_inventory_with_status(
+        "List all numbered items in Chapter 3.",
+        [ch3_anchor],
+        alice,
+    )
+    ch3_ids = [c.metadata["chunk_id"] for c in ch3.chunks]
+    assert ch3_ids == ["c3-0", "c3-1", "c3-2"]
+    assert all("Board Oversight" not in c.content for c in ch3.chunks)
+    assert ch3.complete is True
+    assert ch3.stop_boundary_found is True
+
+
+def test_collect_section_inventory_bounded_pagination_without_page_metadata(tmp_path):
+    dim = 4
+
+    class UnitEmbeddings:
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [1.0, 0.0, 0.0, 0.0]
+
+    store = ChromaVectorStore(
+        embedding_provider=UnitEmbeddings(),
+        settings=make_settings(tmp_path, embedding_dimension=dim),
+    )
+    alice = UserPrincipal(user_id="alice")
+
+    # Build a 90-chunk Markdown/TXT document with NO page_number metadata.
+    # Include an unauthorized chunk (index 3 owned by bob) to verify pagination
+    # does NOT stop early when a window returns fewer authorized rows.
+    chunks = []
+    for idx in range(90):
+        if idx == 0:
+            content = "POL-7 RUNBOOK CONTROLS\na. Base procedure."
+            owner = "alice"
+        elif idx == 3:
+            content = "(3) RUNBOOK CONTROLS | UNAUTHORIZED BOB ENTRY"
+            owner = "bob"
+        else:
+            content = f"({idx}) RUNBOOK CONTROLS | ENTRY {idx}"
+            owner = "alice"
+        ch = make_chunk(
+            chunk_id=f"md-{idx:03d}",
+            document_id="doc-md",
+            owner_id=owner,
+            roles=(),
+            content=content,
+        )
+        ch.metadata["file_type"] = "markdown"
+        ch.metadata.pop("page_number", None)
+        ch.metadata["chunk_index"] = idx
+        chunks.append(ch)
+    store.add_chunks(chunks)
+
+    # Track every Chroma .get() batch size to prove requests are strictly bounded.
+    original_get = store.collection.get
+    batch_sizes: list[int] = []
+
+    def spy_get(**kwargs):
+        res = original_get(**kwargs)
+        batch_sizes.append(len(res.get("ids") or []))
+        return res
+
+    store.collection.get = spy_get
+    from app.retrieval.chroma_store import RetrievedChunk
+
+    anchor = RetrievedChunk(
+        content=chunks[0].content,
+        metadata=chunks[0].metadata,
+        distance=0.2,
+        relevance_score=2.0,
+        score_type="reranker_logit",
+    )
+    query = "List all enhancements for POL-7 Runbook Controls."
+
+    try:
+        truncated = store.collect_section_subsection_inventory_with_status(
+            query,
+            [anchor],
+            alice,
+            max_scan_chunks=25,
+            max_results=30,
+        )
+    finally:
+        store.collection.get = original_get
+
+    # Never requested more than the bounded batch size (20) in a single call.
+    assert batch_sizes
+    assert max(batch_sizes) <= 20
+    assert sum(batch_sizes) < 90
+    # Deterministic ordering, unauthorized chunk 3 excluded, pagination continued past index 3.
+    ids = [c.metadata["chunk_id"] for c in truncated.chunks]
+    assert ids == sorted(ids)
+    assert "md-003" not in ids
+    assert "md-004" in ids
+    assert "md-024" in ids
+    assert all("UNAUTHORIZED" not in c.content for c in truncated.chunks)
+    assert truncated.complete is False
+    assert truncated.truncated is True
+    assert truncated.truncation_reason == "max_scan_chunks"
+
+    # Now test a complete TXT inventory whose next parent boundary lies within the budget.
+    txt_chunks = []
+    for idx, text in enumerate([
+        "SEC-2 STORAGE POLICY\na. Base rule.",
+        "(1) STORAGE POLICY | BACKUPS",
+        "(2) STORAGE POLICY | ENCRYPTION",
+        "SEC-3 NETWORK POLICY\nNext section.",
+    ]):
+        ch = make_chunk(
+            chunk_id=f"txt-{idx}",
+            document_id="doc-txt",
+            owner_id="alice",
+            roles=(),
+            content=text,
+        )
+        ch.metadata["file_type"] = "txt"
+        ch.metadata.pop("page_number", None)
+        ch.metadata["chunk_index"] = idx
+        txt_chunks.append(ch)
+    store.add_chunks(txt_chunks)
+
+    txt_anchor = RetrievedChunk(
+        content=txt_chunks[0].content,
+        metadata=txt_chunks[0].metadata,
+        distance=0.2,
+        relevance_score=2.0,
+        score_type="reranker_logit",
+    )
+    complete = store.collect_section_subsection_inventory_with_status(
+        "Enumerate every enhancement for SEC-2 Storage Policy.",
+        [txt_anchor],
+        alice,
+        max_scan_chunks=25,
+        max_results=10,
+    )
+    assert [c.metadata["chunk_id"] for c in complete.chunks] == ["txt-0", "txt-1", "txt-2"]
+    assert complete.complete is True
+    assert complete.truncated is False
+    assert complete.stop_boundary_found is True

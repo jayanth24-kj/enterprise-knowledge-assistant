@@ -223,3 +223,32 @@ def test_incomplete_passage_prompt_instructs_explicit_missing_evidence_disclosur
     assert "truncated, incomplete, or lists only a heading or summary entry" in system_prompt
     assert "full evidence is missing from the supplied passages" in system_prompt
     assert "[S1]" in answer
+
+
+def test_generate_grounded_answer_includes_inventory_truncation_notice():
+    model = FakeModel("This list may be incomplete due to scan bounds [S1].")
+    chunk = RetrievedChunk(
+        content="POL-1 BASE\n(1) ITEM ONE",
+        metadata={
+            "document_id": "doc-pol",
+            "source": "policy.pdf",
+            "file_type": "pdf",
+            "chunk_id": "c-1",
+            "page_number": 10,
+        },
+        distance=0.2,
+        relevance_score=2.0,
+    )
+    note = "Completeness notice: stopped at max_results; inventory may be incomplete."
+    generate_grounded_answer(
+        "List all POL-1 enhancements.",
+        [chunk],
+        model,
+        context_note=note,
+    )
+
+    system_prompt = model.messages[0][1].lower()
+    human_prompt = model.messages[1][1]
+    assert "completeness notice" in system_prompt
+    assert "may be incomplete" in system_prompt
+    assert note in human_prompt
